@@ -1,0 +1,13 @@
+# NL2Geometry Python 测试依赖
+#
+# 仅用于验证「导出的 Python 绘图程序」能否独立运行；浏览器端零依赖，双击 index.html 即可使用。
+#
+# 安装：
+#   python -m pip install -r requirements.txt
+#
+# 解释器竞争时显式指定（推荐，避免依赖 PATH 顺序）：
+#   set PYTHON=C:\Users\<用户名>\AppData\Local\Programs\Python\Python313\python.exe
+#   或在项目内创建虚拟环境：python -m venv .venv && .venv\Scripts\python -m pip install -r requirements.txt
+#
+# 版本范围：matplotlib 3.5 起支持 Python 3.9+；已验证基线为 matplotlib 3.10.8 / Python 3.13.2。
+matplotlib>=3.5,<4

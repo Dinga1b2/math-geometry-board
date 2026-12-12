@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light">
+  <title>NL2Geometry · 二维几何构造</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111827'/%3E%3Cpath d='M7 24 L16 8 L25 24 Z' fill='none' stroke='%23fff' stroke-width='2'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="tb-brand">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="22" height="22">
+          <path d="M6 25 L16 7 L26 25 Z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/>
+          <circle cx="16" cy="18" r="2.2" fill="currentColor"/>
+        </svg>
+      </div>
+      <div class="tb-brand-text">
+        <b>NL2Geometry</b>
+        <span>本地二维几何构造</span>
+      </div>
+    </div>
+
+    <div class="tb-project">
+      <input id="projectName" class="tb-name" value="未命名项目" aria-label="项目名称" spellcheck="false">
+      <button id="newProject" class="tb-btn" type="button" title="新建空白项目">新建</button>
+      <button id="openProject" class="tb-btn" type="button" title="打开 JSON 项目">打开</button>
+      <input id="openFile" type="file" accept=".json,application/json" hidden>
+      <button id="saveProject" class="tb-btn" type="button" title="保存为 JSON 项目">保存</button>
+    </div>
+
+    <div class="tb-actions">
+      <button id="undoBtn" class="tb-btn icon" type="button" title="撤销 (Ctrl+Z)" disabled>↶</button>
+      <button id="redoBtn" class="tb-btn icon" type="button" title="重做 (Ctrl+Shift+Z)" disabled>↷</button>
+      <span class="tb-sep"></span>
+      <button id="topFit" class="tb-btn" type="button" title="适应窗口">适应</button>
+      <button id="topResetView" class="tb-btn" type="button" title="重置视角">重置</button>
+      <button id="inspectorToggle" class="tb-btn inspector-toggle" type="button" title="打开属性面板">属性</button>
+      <button id="exportHandout" class="tb-btn" type="button" title="导出含构造步骤的 HTML 讲义">导出讲义</button>
+      <button id="exportPython" class="tb-btn primary" type="button" title="导出独立 Python 程序">导出 Python</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="panel">
+      <header class="panel-head compact">
+        <div class="brand-text">
+          <h1>构造面板</h1>
+          <p>关键字 · 表单 · 自然语言</p>
+        </div>
+      </header>
+
+      <div class="panel-body">
+        <section class="card tools-card">
+          <div class="card-title">构造工具</div>
+          <div class="tool-grid">
+            <button type="button" class="tool-btn" data-tool="select" title="选择 / 取消当前工具">选择</button>
+            <button type="button" class="tool-btn" data-tool="guide:point">点</button>
+            <button type="button" class="tool-btn" data-tool="guide:segment">线段</button>
+            <button type="button" class="tool-btn" data-tool="guide:line">直线</button>
+            <button type="button" class="tool-btn" data-tool="guide:ray">射线</button>
+            <button type="button" class="tool-btn" data-tool="guide:triangle">三角形</button>
+            <button type="button" class="tool-btn" data-tool="guide:circle">圆</button>
+            <button type="button" class="tool-btn" data-tool="guide:midpoint">中点</button>
+            <button type="button" class="tool-btn" data-tool="guide:foot">垂足</button>
+          </div>
+        </section>
+
+        <section class="card nl-card experimental">
+          <div class="card-title">自然语言构造 <span class="tag">实验性</span></div>
+          <textarea id="nlInput" class="nl-input" rows="3" placeholder="例：圆O的半径为3。AB是圆O的弦，AB=2√5。OC是半径，OC⊥AB于D。"></textarea>
+          <div class="nl-actions">
+            <button id="nlParseBtn" class="btn primary" type="button">解析预览</button>
+            <button id="nlApplyBtn" class="btn" type="button" disabled>应用构造</button>
+            <label class="switch small"><input id="nlClear" type="checkbox"><span>先清空画布</span></label>
+          </div>
+          <div class="nl-examples">
+            <button class="chip" type="button" data-nl-example="chord">弦与垂径</button>
+            <button class="chip" type="button" data-nl-example="inscribed">内接30-60-90</button>
+            <button class="chip" type="button" data-nl-example="midpoint">等腰+中点</button>
+            <button class="chip" type="button" data-nl-example="rightTriangle">直角三角形</button>
+            <button class="chip" type="button" data-nl-example="foot">垂足</button>
+          </div>
+          <div id="nlPreview" class="nl-preview hidden" aria-live="polite"></div>
+        </section>
+
+        <section class="card quick-card">
+          <div class="card-title">快速添加 <span class="tag">表单</span></div>
+          <div class="quick-row">
+            <label for="quickType">类型</label>
+            <select id="quickType" class="quick-type">
+              <optgroup label="点">
+                <option value="point">定点</option>
+              </optgroup>
+              <optgroup label="线">
+                <option value="segment">线段</option>
+                <option value="line">直线</option>
+                <option value="ray">射线</option>
+              </optgroup>
+              <optgroup label="基本图形">
+                <option value="triangle">三角形</option>
+                <option value="quad">四边形</option>
+                <option value="circle">圆</option>
+                <option value="chordPerp">弦与垂径</option>
+              </optgroup>
+              <optgroup label="特殊图形">
+                <option value="rightTriangle">直角三角形</option>
+                <option value="isoscelesTriangle">等腰三角形</option>
+                <option value="equilateralTriangle">等边三角形</option>
+                <option value="isoscelesRightTriangle">等腰直角三角形</option>
+                <option value="rectangle">长方形</option>
+                <option value="square">正方形</option>
+                <option value="parallelogram">平行四边形</option>
+                <option value="rhombus">菱形</option>
+                <option value="trapezoid">梯形</option>
+                <option value="rightTrapezoid">直角梯形</option>
+                <option value="isoscelesTrapezoid">等腰梯形</option>
+              </optgroup>
+              <optgroup label="动点">
+                <option value="freePoint">自由动点</option>
+                <option value="onSeg">线段上的动点</option>
+                <option value="onLine">直线上的动点</option>
+                <option value="onRay">射线上的动点</option>
+                <option value="onCircle">圆上的动点</option>
+              </optgroup>
+              <optgroup label="条件">
+                <option value="lengthCond">定长</option>
+                <option value="angleCond">定角</option>
+                <option value="equalSegCond">等线段</option>
+                <option value="equalArcCond">等弧</option>
+              </optgroup>
+            </select>
+          </div>
+          <div id="quickFields" class="quick-fields"></div>
+          <button id="quickAddBtn" class="btn primary full" type="button">按表单添加</button>
+          <p class="hint">点名留空会自动取新字母；坐标和数值支持 √、π、分数。</p>
+          <div id="quickMsg" class="msg" aria-live="polite"></div>
+        </section>
+
+        <section class="card condition-card">
+          <div class="card-title">条件 <span class="tag" id="condCount">0</span></div>
+          <div id="conditionList" class="condition-list"></div>
+          <p class="hint">条件会自动保持。拖动受约束的空心点即可改变图形；点击 × 移除条件并释放对应的点。</p>
+        </section>
+
+        <section class="card hints-card">
+          <div class="card-title">关键字提示 <span class="tag">已整合到命令编辑器</span></div>
+          <div class="chips" id="chips">
+            <button class="chip" type="button" data-chip="点 A (1, 2)">定点</button>
+            <button class="chip" type="button" data-chip="点 A (√2, √3)">无理坐标</button>
+            <button class="chip" type="button" data-chip="线段 AB">线段</button>
+            <button class="chip" type="button" data-chip="直线 AB">直线</button>
+            <button class="chip" type="button" data-chip="三角形 ABC">三角形</button>
+            <button class="chip" type="button" data-chip="圆 O 3">圆</button>
+            <button class="chip" type="button" data-chip="动点 P 在 AB 上">动点</button>
+            <button class="chip" type="button" data-chip="动点 P 在 AB 上&#10;线段 CP">动线</button>
+            <button class="chip" type="button" data-chip="动点 C (0, 3)&#10;三角形 ABC">动形</button>
+            <button class="chip" type="button" data-chip="中点 M AB">中点</button>
+            <button class="chip" type="button" data-chip="交点 P AB CD">交点</button>
+            <button class="chip" type="button" data-chip="角 BAC">角度</button>
+            <button class="chip" type="button" data-chip="线段 AB 蓝">颜色</button>
+          </div>
+          <div class="chips-label">条件 / 特殊图形</div>
+          <div class="chips" id="condChips">
+            <button class="chip" type="button" data-chip="AB=5">定长</button>
+            <button class="chip" type="button" data-chip="∠BAC=60°">定角</button>
+            <button class="chip" type="button" data-chip="AB=CD">等线段</button>
+            <button class="chip" type="button" data-chip="弧AB=弧CD">等弧</button>
+            <button class="chip" type="button" data-chip="直角三角形 ABC">直角三角形</button>
+            <button class="chip" type="button" data-chip="等腰三角形 ABC">等腰三角形</button>
+            <button class="chip" type="button" data-chip="等腰直角三角形 ABC">等腰直角三角形</button>
+            <button class="chip" type="button" data-chip="等边三角形 ABC">等边三角形</button>
+            <button class="chip" type="button" data-chip="长方形 ABCD">长方形</button>
+            <button class="chip" type="button" data-chip="正方形 ABCD">正方形</button>
+            <button class="chip" type="button" data-chip="平行四边形 ABCD">平行四边形</button>
+            <button class="chip" type="button" data-chip="菱形 ABCD">菱形</button>
+            <button class="chip" type="button" data-chip="梯形 ABCD">梯形</button>
+          </div>
+          <details class="help">
+            <summary>关键字写法（点击展开）</summary>
+            <div class="help-grid">
+              <div class="help-row"><code>point A 0 0</code><span>英文 DSL：定点</span></div>
+              <div class="help-row"><code>segment AB</code><span>英文 DSL：线段</span></div>
+              <div class="help-row"><code>midpoint D AB</code><span>英文 DSL：中点</span></div>
+              <div class="help-row"><code>distance AB 5</code><span>英文 DSL：定长</span></div>
+              <div class="help-row"><code>angle ABC 60</code><span>英文 DSL：定角</span></div>
+              <div class="help-row"><code>intersection E AB CD</code><span>英文 DSL：交点</span></div>
+              <div class="help-row"><code>点 A (1, 2)</code><span>定点</span></div>
+              <div class="help-row"><code>点 A (√2, √3)</code><span>无理数坐标</span></div>
+              <div class="help-row"><code>点 B (1+√2, π)</code><span>和式 / π 坐标</span></div>
+              <div class="help-row"><code>SQRT(2)</code><span>自动转为 √(2)</span></div>
+              <div class="help-row"><code>线段 AB</code><span>线段</span></div>
+              <div class="help-row"><code>直线 AB</code><span>直线</span></div>
+              <div class="help-row"><code>射线 AB</code><span>射线</span></div>
+              <div class="help-row"><code>三角形 ABC</code><span>三角形</span></div>
+              <div class="help-row"><code>四边形 ABCD</code><span>四边形</span></div>
+              <div class="help-row"><code>圆 O 3</code><span>圆心 O、半径 3</span></div>
+              <div class="help-row"><code>圆 O √2</code><span>无理数半径</span></div>
+              <div class="help-row"><code>垂径 3, 2√5</code><span>半径3、弦长2√5，自动作弦与垂径</span></div>
+              <div class="help-row"><code>动点 P 在 AB 上</code><span>在线段上滑动</span></div>
+              <div class="help-row"><code>动点 P 在直线 AB 上</code><span>在直线上滑动</span></div>
+              <div class="help-row"><code>动点 P 在圆 O 上</code><span>在圆周上滑动</span></div>
+              <div class="help-row"><code>动点 P (2, 1)</code><span>自由拖动</span></div>
+              <div class="help-row"><code>中点 M AB</code><span>AB 的中点</span></div>
+              <div class="help-row"><code>交点 P AB CD</code><span>两直线交点</span></div>
+              <div class="help-row"><code>角 BAC</code><span>显示 ∠BAC</span></div>
+              <div class="help-row"><code>线段 AB 蓝</code><span>指定标准色</span></div>
+              <div class="help-row"><code>AB=5</code><span>定长约束</span></div>
+              <div class="help-row"><code>AB=√5</code><span>无理数长度约束</span></div>
+              <div class="help-row"><code>∠BAC=60°</code><span>定角约束</span></div>
+              <div class="help-row"><code>AB=CD</code><span>两线段相等</span></div>
+              <div class="help-row"><code>弧AB=弧CD</code><span>同圆两弧相等</span></div>
+              <div class="help-row"><code>垂足 E D A B</code><span>从 D 向 AB 作垂线</span></div>
+              <div class="help-row"><code>直角三角形 ABC</code><span>直角在中间字母 B</span></div>
+              <div class="help-row"><code>等腰三角形 ABC</code><span>顶角在首字母 A</span></div>
+              <div class="help-row"><code>等腰直角三角形 ABC</code><span>直角和顶角都在首字母 A</span></div>
+              <div class="help-row"><code>等边三角形 ABC</code><span>三边相等</span></div>
+              <div class="help-row"><code>长方形 ABCD</code><span>矩形</span></div>
+              <div class="help-row"><code>正方形 ABCD</code><span>正方形</span></div>
+              <div class="help-row"><code>平行四边形 ABCD</code><span>两组对边平行</span></div>
+              <div class="help-row"><code>菱形 ABCD</code><span>四边相等</span></div>
+              <div class="help-row"><code>梯形 ABCD</code><span>AB∥CD</span></div>
+              <div class="help-row"><code>直角梯形 ABCD</code><span>AB∥CD 且有直角</span></div>
+              <div class="help-row"><code>等腰梯形 ABCD</code><span>AB∥CD 且两腰相等</span></div>
+            </div>
+            <p class="help-note">名称用单个字母（A–Z），可一次输入多行。数字支持小数、分数、根号和 π，例如 1.5、3/2、√5、2√3/2、π/2、1+√2；输入 SQRT（大小写不限）会自动变为 √。英文 DSL 采用严格校验：引用不存在的点会明确指出缺少哪个点。所有输入最终都进入同一套几何模型。</p>
+          </details>
+        </section>
+
+        <section class="card">
+          <div class="card-title">坐标系</div>
+          <label class="switch">
+            <input type="checkbox" id="axesToggle" checked>
+            <span>建立平面直角坐标系</span>
+          </label>
+          <div class="switch-grid">
+            <label class="switch small"><input type="checkbox" id="gridToggle" checked><span>显示网格</span></label>
+            <label class="switch small"><input type="checkbox" id="coordsToggle" checked><span>标注点坐标</span></label>
+            <label class="switch small"><input type="checkbox" id="snapToggle"><span>吸附 0.5 格</span></label>
+            <label class="switch small"><input type="checkbox" id="snapIntToggle"><span>整数点吸附</span></label>
+            <label class="switch small"><input type="checkbox" id="angleSnapToggle" checked><span>特殊角吸附</span></label>
+          </div>
+          <div class="origin">
+            <span>画布中心</span>
+            <input id="originX" type="number" step="0.5" value="0" aria-label="画布中心的横坐标">
+            <span class="comma">,</span>
+            <input id="originY" type="number" step="0.5" value="0" aria-label="画布中心的纵坐标">
+            <button id="centerOrigin" class="btn mini" type="button">原点居中</button>
+          </div>
+          <p class="hint">中心坐标取 (0, 0) 时，坐标原点位于画布正中央。整数点吸附与 0.5 格吸附互斥，开启时自由点优先落到整数坐标；特殊角吸附对拖动中的夹角和圆心角生效。</p>
+        </section>
+
+        <section class="card">
+          <div class="card-title">测量</div>
+          <div class="measure-actions">
+            <button id="measureAllLengths" class="btn" type="button">全部边长</button>
+            <button id="measureAllAngles" class="btn" type="button">全部角度</button>
+            <button id="clearMarks" class="btn" type="button">清除标注</button>
+          </div>
+          <p class="hint">点击线段查看长度（小数）；点击长度标签切换分数或无理数精确值，再次点击线段可取消标注。鼠标靠近顶点会出现可点击的角；点击点查看坐标。</p>
+          <p id="markSummary" class="mark-summary"></p>
+        </section>
+
+        <section class="card">
+          <div class="card-title">示例与画布 <span class="tag" id="presetCount">0</span></div>
+          <div class="preset-tools">
+            <input id="presetSearch" class="preset-search" type="search" placeholder="搜索示例：中线 · 圆 · 垂径" aria-label="搜索示例" spellcheck="false">
+            <div id="presetCats" class="preset-cats" role="group" aria-label="示例分类"></div>
+          </div>
+          <div class="presets" id="presets"></div>
+          <p id="presetEmpty" class="hint hidden">没有匹配的示例，换个关键词或分类试试。</p>
+          <p class="hint">载入示例会替换当前画布，并记入历史。</p>
+          <button id="clearAll" class="btn danger full" type="button">清空画布</button>
+        </section>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <div class="stage" id="stageWrap">
+        <svg id="stage" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="几何绘图区"></svg>
+
+        <div class="stage-tools" role="group" aria-label="视图工具">
+          <button id="zoomIn" type="button" title="放大">＋</button>
+          <button id="zoomOut" type="button" title="缩小">－</button>
+          <span class="sep"></span>
+          <button id="fitView" type="button" title="适应窗口">⛶</button>
+          <button id="resetView" type="button" title="重置视角">⟲</button>
+        </div>
+
+        <div class="create-tools" id="createTools" role="group" aria-label="画布创建工具">
+          <span class="create-label">画布创建</span>
+          <button type="button" data-create="point" title="点击画布放置定点">放点</button>
+          <button type="button" data-create="segment" title="依次点击两个点连成线段">连线</button>
+          <button type="button" data-create="polygon" title="依次点击多个点，按 Enter 或“完成”闭合">多边形</button>
+          <button type="button" data-create="circle" title="先点圆心，再点半径位置">圆</button>
+          <span class="sep"></span>
+          <button type="button" id="createFinish" class="create-action hidden">完成</button>
+          <button type="button" id="createCancel" class="create-action hidden">退出</button>
+        </div>
+        <div id="createHint" class="create-hint hidden"></div>
+
+        <div class="stage-hint" id="stageHint">拖动空心圆点改变图形 · 点击线段 / 角 / 点查看</div>
+
+        <div id="emptyHint" class="empty-hint">
+          <div>
+            <div class="empty-icon">△</div>
+            <p>在底部命令栏或引导面板开始构造</p>
+          </div>
+        </div>
+
+        <div id="infoCard" class="info-card hidden" aria-live="polite"></div>
+        <div id="toast" class="toast" role="status"></div>
+      </div>
+
+      <section class="dock" id="dock">
+        <div class="dock-head">
+          <div class="dock-tabs" id="dockTabs" role="tablist" aria-label="底部工作区">
+            <button type="button" class="active" data-dock="input">构造输入</button>
+            <button type="button" data-dock="code">程序代码</button>
+            <button type="button" data-dock="history">构造历史</button>
+            <button type="button" data-dock="replay">步骤回放</button>
+            <button type="button" data-dock="practice">练习</button>
+          </div>
+          <button id="dockToggle" class="dock-toggle" type="button" title="收起 / 展开工作区">▾</button>
+        </div>
+
+        <div class="dock-body" id="dockBody">
+          <div class="dock-panel" data-dock-panel="input">
+            <div class="mode-tabs" id="modeTabs" role="tablist" aria-label="构造输入模式">
+              <button type="button" class="active" data-mode="command">命令模式</button>
+              <button type="button" data-mode="guide">引导模式</button>
+              <button type="button" data-mode="recommend">智能推荐 <span id="recommendBadge" class="mode-badge"></span></button>
+            </div>
+
+            <div class="mode-panel" data-mode-panel="command">
+              <div class="cmd-wrap">
+                <textarea id="cmdInput" class="cmd-box" rows="4" spellcheck="false"
+                  placeholder="英文 DSL 示例：&#10;point A 0 0&#10;point B 6 0&#10;point C 3 4&#10;triangle ABC&#10;&#10;也兼容：点 A (-3, -2)、线段 AB、中点 M AB"></textarea>
+                <div id="cmdAuto" class="cmd-auto hidden" role="listbox"></div>
+              </div>
+              <div class="input-actions">
+                <button id="addBtn" class="btn primary" type="button">执行命令</button>
+                <button id="clearInputBtn" class="btn" type="button">清空输入</button>
+                <span class="kbd-hint">Ctrl + Enter 执行 · Ctrl + Space 补全</span>
+              </div>
+              <div id="irrHint" class="irr-hint hidden" aria-live="polite"></div>
+              <div id="msg" class="msg" aria-live="polite"></div>
+            </div>
+
+            <div class="mode-panel hidden" data-mode-panel="guide">
+              <div id="guidePanel">
+                <div id="guideOps" class="guide-ops"></div>
+                <div id="guideSession" class="guide-session hidden"></div>
+                <div class="guide-recommend-row">
+                  <span id="guideRecommendHint">推荐会随当前模型自动更新</span>
+                  <button id="guideRecommendLink" class="btn mini" type="button">查看智能推荐</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="mode-panel hidden" data-mode-panel="recommend">
+              <div id="recommendPanel" class="recommend-list"></div>
+            </div>
+          </div>
+
+          <div class="dock-panel hidden" data-dock-panel="code">
+            <div class="code-toolbar">
+              <button id="refreshCode" class="btn mini" type="button">刷新代码</button>
+              <button id="copyCode" class="btn mini" type="button">复制</button>
+              <button id="downloadCode" class="btn mini" type="button">下载 .py</button>
+              <span id="codeStatus" class="code-status"></span>
+            </div>
+            <pre id="codeView" class="code-view" tabindex="0"></pre>
+          </div>
+
+          <div class="dock-panel hidden" data-dock-panel="history">
+            <div id="historyList" class="history-list"></div>
+          </div>
+
+          <div class="dock-panel hidden" data-dock-panel="replay">
+            <div class="replay-toolbar">
+              <button id="replayStart" class="btn primary mini" type="button">开始回放</button>
+              <button id="replayPrev" class="btn mini" type="button" disabled>上一步</button>
+              <button id="replayPlay" class="btn mini" type="button" disabled>播放</button>
+              <button id="replayNext" class="btn mini" type="button" disabled>下一步</button>
+              <button id="replayExit" class="btn mini" type="button" disabled>退出回放</button>
+              <span id="replayStatus" class="replay-status"></span>
+            </div>
+            <div id="replayList" class="replay-list"></div>
+          </div>
+
+          <div class="dock-panel hidden" data-dock-panel="practice">
+            <div class="practice-toolbar">
+              <select id="practiceSelect" aria-label="选择练习题目"></select>
+              <button id="practiceStart" class="btn primary mini" type="button">开始练习</button>
+              <button id="practiceCheck" class="btn mini" type="button" disabled>检查答案</button>
+              <button id="practiceAnswer" class="btn mini" type="button" disabled>显示答案</button>
+              <button id="practiceExit" class="btn mini" type="button" disabled>退出练习</button>
+            </div>
+            <div id="practiceBody" class="practice-body"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <aside class="inspector" id="inspector">
+      <div class="inspector-head">
+        <b>属性</b>
+        <span>选中对象后显示详细属性与依赖</span>
+        <button id="inspectorClose" class="inspector-close" type="button" title="关闭属性面板" aria-label="关闭属性面板">×</button>
+      </div>
+      <div class="inspector-body">
+        <div id="selectedBar" class="selected-bar"></div>
+        <div id="inspectorDetails" class="inspector-details"></div>
+        <div class="inspector-subtitle">几何验证</div>
+        <div id="validationPanel" class="validation-panel"></div>
+        <div class="inspector-subtitle">对象列表</div>
+        <div id="objectList" class="object-list"></div>
+      </div>
+    </aside>
+  </div>
+</div>
+<div id="inspectorBackdrop" class="inspector-backdrop" hidden></div>
+
+<div id="handoutDialog" class="modal-backdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="handoutTitle">
+    <div class="modal-head">
+      <b id="handoutTitle">导出讲义</b>
+      <button id="handoutClose" class="modal-close" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <label class="modal-row" for="handoutTemplate">
+        <span>模板</span>
+        <select id="handoutTemplate">
+          <option value="standard">标准讲义</option>
+          <option value="classroom">课堂大字</option>
+          <option value="compact">紧凑打印</option>
+        </select>
+      </label>
+      <div class="modal-checks">
+        <label><input id="handoutFigure" type="checkbox" checked> 包含可拖动图形</label>
+        <label><input id="handoutConditions" type="checkbox" checked> 包含约束条件</label>
+        <label><input id="handoutPython" type="checkbox" checked> 包含 Python 代码</label>
+        <label><input id="handoutPrint" type="checkbox" checked> A4 打印优化</label>
+      </div>
+      <p class="hint">讲义是独立 HTML 文件，图形可拖动，也可离线打开或直接打印。</p>
+      <div id="handoutMsg" class="msg" aria-live="polite"></div>
+    </div>
+    <div class="modal-actions">
+      <button id="handoutCancel" class="btn" type="button">取消</button>
+      <button id="handoutExport" class="btn primary" type="button">导出讲义</button>
+    </div>
+  </div>
+</div>
+
+<script src="js/core/geo-core.js"></script>
+<script src="js/core/action-schema.js"></script>
+<script src="js/core/geometry-solver.js"></script>
+<script src="js/core/geometry-validator.js"></script>
+<script src="js/core/action-engine.js"></script>
+<script src="js/nl/nl-parser.js"></script>
+<script src="js/nl/nl-actions.js"></script>
+<script src="js/core/dsl.js"></script>
+<script src="js/guide/guide.js"></script>
+<script src="js/intelligence/rules.js"></script>
+<script src="js/intelligence/recommender.js"></script>
+<script src="js/codegen/python.js"></script>
+<script src="js/doc/handout.js"></script>
+<script src="js/practice/practice.js"></script>
+<script src="js/app/ui-meta.js"></script>
+<script src="js/app/presets.js"></script>
+<script src="js/app/exact-number.js"></script>
+<script src="js/history/history.js"></script>
+<script src="js/storage/storage.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

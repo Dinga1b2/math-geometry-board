@@ -1,0 +1,20 @@
+{
+  "name": "nl2geometry",
+  "version": "2.0.0",
+  "private": true,
+  "description": "NL2Geometry 原生 HTML/CSS/JS 二维几何构造系统",
+  "scripts": {
+    "test": "node tests/run-all.js",
+    "test:env": "node tests/env-check.js",
+    "test:unit": "node tests/run-unit.js",
+    "test:python": "node tests/verify-python.js",
+    "test:dsl": "node tests/dsl-integration.test.js",
+    "test:e2e": "node tests/e2e.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.65.2"
+  }
+}

@@ -1,0 +1,19 @@
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
+
+# Python 测试环境与本地产物
+.venv/
+venv/
+__pycache__/
+*.pyc
+.mplconfig/
+
+# 发布包与压缩产物：发布包由源码生成，不入库，避免仓库与分发包不一致
+release/
+*.zip
+
+# 测试与编辑器临时产物
+.tmp/
+coverage/
