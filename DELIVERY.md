@@ -1,162 +1,164 @@
-# NL2Geometry 第四阶段交付说明
+# NL2Geometry v2.0.0 交付说明
 
-## 1. 修改文件清单
+- 版本：2.0.0
+- 生成日期：2026-12-12
+- 唯一权威源目录：`C:/Users/倪/Desktop/AI_for_study/math-geometry-board`
+- 正式发布包：`release/nl2geometry-v2.0.0.zip`（由上面的源目录生成，不入库）
+- 运行方式：解压后双击 `index.html`，无需安装、无需联网、无需服务端。
 
-### 核心执行与验证
+## 1. 本次变更（P0 工程基线）
 
-- `js/core/action-engine.js`：内置批量 Schema 预验证、未知类型检查、默认原子事务。
-- `js/core/action-schema.js`：完整参数/语义校验，普通 legacy 拒绝。
-- `js/core/dsl.js`：中文/等式命令显式编译，普通输入不再产生 legacy，新增旧项目迁移编译。
-- `js/core/geometry-validator.js`：统一容差、局部坐标面积计算、极小圆半径检查。
-- `js/core/geo-core.js`：导出统一 `TOLERANCE` 容差表。
+| 文件 | 变更 | 原因 |
+|---|---|---|
+| `requirements.txt`（新增） | 声明 `matplotlib>=3.5,<4` 与安装方式 | 此前依赖只存在于某台机器的环境里，无法复现 |
+| `tests/env-check.js`（新增） | 统一解析 Python 解释器并检查版本、matplotlib、中文字体 | 本机 PATH 首位是未装 matplotlib 的工具链解释器，导致测试结果取决于偶然的 PATH 顺序 |
+| `tests/verify-python.js` | 改用统一解析器，打印来源与实际可执行文件；缺失提示带安装命令 | 不再依赖 `python` 恰好指向正确解释器 |
+| `tests/core.test.js` | 同上；环境不就绪时明确失败并给出解释器路径 | 不允许把环境缺失伪装成通过 |
+| `tests/run-all.js` | 新增「Python 测试环境」阶段；环境缺失单独上报；失败优先于缺失 | 让「未执行」与「通过」在汇总里可区分 |
+| `package.json` | 新增 `test:env` 脚本与 `engines.node>=18` | 与测试链一致 |
+| `tools/package-release.js`（新增） | 无依赖的发布包生成脚本，写入标准正斜杠路径的 zip，并输出 SHA-256 | `Compress-Archive` 在 PowerShell 5.1 下写入反斜杠路径，`unzip` / 7-Zip / macOS 会判定异常 |
+| `.gitignore` | 增加 `.venv/`、`release/`、`*.zip`、`__pycache__/` 等 | 本地环境与发布产物不入库 |
+| `TESTING.md` | 补充解释器选择顺序、环境缺失报告规则 | 让复现步骤与实现一致 |
+| `DELIVERY.md` | 重写为版本化交付说明 | 原文档的 329 项数字已与代码不符 |
 
-### 应用层
+未改动：几何算法、数学语义、Action 语义、SVG 渲染、`app.js` 结构、测试判据。`app.js` 未拆分，未新增产品功能。
 
-- `js/app.js`：Validator 接入、验证面板、拖动验证、入口统一。
-- `js/app/ui-meta.js`、`js/app/presets.js`、`js/app/exact-number.js`：应用数据与纯函数拆分。
-- `js/history/history.js`：历史栈、撤销重做、拖动手势。
-- `js/storage/storage.js`：自动保存、读取、清理与下载工具。
-- `index.html`、`css/style.css`：验证面板与模块加载。
-- `js/codegen/python.js`：中文字体探测回退、无显示环境 Agg 回退、渲染前诊断。
+## 2. Python 测试环境
 
-### 测试与交付
+解析顺序（`tests/env-check.js`）：
 
-- `tests/`：新增历史、存储、边界、Action Engine、legacy 收紧、入口一致性等测试。
-- `package.json`、`package-lock.json`、`TESTING.md`、`.gitignore`。
-- `tests/run-unit.js`、`tests/run-all.js`、`tests/verify-python.js`。
+1. `PYTHON` 环境变量（显式指定，具有权威性，不可用即报错，不回退）。
+2. 项目内 `.venv`。
+3. Windows `py -3` 启动器。
+4. PATH 上的 `python`。
+5. 已知安装目录（`%LOCALAPPDATA%\Programs\Python\Python3*` 等）。
 
-## 2. 当前架构
+就绪判定为：Python >= 3.9 **且** 能真实 `import matplotlib`。
 
-```text
-index.html
-├── js/core
-│   ├── geo-core.js            数学、精确数、GeometryDocument
-│   ├── geometry-solver.js     共享坐标求解
-│   ├── geometry-validator.js  数学验证
-│   ├── action-schema.js       参数与语义预验证
-│   ├── action-engine.js       唯一执行事务入口
-│   └── dsl.js                 命令解析与显式 Action 编译
-├── js/nl
-│   ├── nl-parser.js           自然语言中间语义
-│   └── nl-actions.js          自然语言 → 标准 Action
-├── js/guide/guide.js          引导构造 → 标准 Action
-├── js/intelligence            推荐与规则
-├── js/codegen/python.js       Python 绘图生成
-├── js/doc/handout.js          讲义导出
-├── js/practice/practice.js    练习模式
-├── js/app
-│   ├── ui-meta.js             颜色、点类型、图形名称
-│   ├── presets.js             内置示例与搜索
-│   └── exact-number.js        精确数解析
-├── js/history/history.js      历史与拖动手势
-├── js/storage/storage.js      自动保存与下载
-└── js/app.js                  UI、画布、事件与应用状态
+本次实测使用的解释器：
+
+- 启动命令：`py -3`
+- 实际可执行文件：`C:\Users\倪\AppData\Local\Programs\Python\Python313\python.exe`
+- 版本：Python 3.13.2 / matplotlib 3.10.8
+- 中文字体：Microsoft YaHei、SimHei
+
+被拒绝的解释器（记录在环境检查输出里）：
+
+- `python`（PATH 首位，工作区自带）：Python 3.13.14，`ModuleNotFoundError: No module named 'matplotlib'`。
+
+安装与指定方式：
+
+```powershell
+python -m pip install -r requirements.txt
+$env:PYTHON = "C:\Users\<用户名>\AppData\Local\Programs\Python\Python313\python.exe"
 ```
 
-## 3. Action 执行流程
+## 3. Git 基线
+
+- 仓库：`math-geometry-board/.git`，默认分支 `main`。
+- 初始提交：`b340d34 chore: 建立 v2.0.0 工程基线`（51 个文件）。
+- 标签：`v2.0.0`（附注标签）。
+- 排除项：`node_modules/`、`.venv/`、`release/`、`*.zip`、`__pycache__/`、日志与系统文件。
+- 后续提交：本文件与打包脚本的更新以独立提交记录，`git log --oneline` 可逐条回溯。
+
+## 4. 发布包
+
+生成方式（在源目录执行）：
+
+```bash
+node tools/package-release.js
+```
+
+脚本只打包源码与文档（排除 `node_modules/`、`.git/`、`release/`），按 ZIP 规范用正斜杠写入条目路径，并同步输出 `release/nl2geometry-v2.0.0.sha256.txt`。
+
+包内文件清单（52 个，全部为源码与文档，不含 `node_modules`）：
+
+```text
+nl2geometry-v2.0.0/
+├── index.html                 单页入口，file:// 直接运行
+├── css/style.css
+├── js/                        20 个模块
+│   ├── app.js                   UI、画布、事件与应用状态
+│   ├── app/{ui-meta,presets,exact-number}.js
+│   ├── core/{geo-core,geometry-solver,geometry-validator,action-schema,action-engine,dsl}.js
+│   ├── nl/{nl-parser,nl-actions}.js
+│   ├── guide/guide.js
+│   ├── intelligence/{rules,recommender}.js
+│   ├── codegen/python.js
+│   ├── doc/handout.js
+│   ├── practice/practice.js
+│   ├── history/history.js
+│   └── storage/storage.js
+├── tests/                     23 个文件（21 个测试套件 + env-check / run-all / run-unit / verify-python）
+├── tools/package-release.js   发布包生成脚本
+├── package.json / package-lock.json
+├── requirements.txt
+├── TESTING.md
+├── DELIVERY.md
+└── .gitignore
+```
+
+完整性校验方法：
+
+1. 校验和：`release/nl2geometry-v2.0.0.sha256.txt`（放在包外，避免自指），用 `certutil -hashfile` 或 `sha256sum -c` 比对。
+2. 结构校验：`index.html` 中全部 `<script src>` 与 `<link href>` 在包内均存在。
+3. 运行校验：解压到临时目录，以 `file://` 加载，等待 `window.GeoApp` 就绪，检查示例已载入、执行一条构造命令、确认无脚本错误。
+4. 归档校验：`unzip -t` 无错误，解出文件哈希与源目录一致。
+
+## 5. 测试结果（2026-12-12 实测）
+
+| 阶段 | 结果 | 通过断言 | 失败 | 跳过 |
+|---|---|---:|---:|---:|
+| Python 测试环境检查 | pass | 环境就绪（3.13.2 + matplotlib 3.10.8） | 0 | 0 |
+| JavaScript 单元测试（17 个套件） | pass | 175 | 0 | 0 |
+| DSL 集成测试 | pass | 35 | 0 | 0 |
+| 浏览器 E2E | pass | 130 | 0 | 0 |
+| Python 语法检查（`py_compile`） | pass | 1 | 0 | 0 |
+| Python 独立运行（Agg 后端） | pass | 1 | 0 | 0 |
+| 合计 | 全部 pass | 340 条断言 + 环境检查 | 0 | 0 |
+
+`npm test` 退出码 0，stdout 末行「全部测试通过。」。
+
+与上一版交付出入：此前「329 项全通过」对应的环境已不存在（PATH 首位换成未装 matplotlib 的解释器），实测单元测试为 175 条断言通过、DSL 35、E2E 130。
+
+## 6. 发布包校验（实测）
+
+- `unzip -t`：`No errors detected`，条目路径为正斜杠（无 `\` 分隔符）。
+- 文件数：包内 52 个，与源目录逐文件比对**无缺失、无多余、无哈希差异**。
+- 结构校验：`index.html` 引用的 21 个资源（20 个脚本 + 1 个样式表）全部命中。
+- 运行校验：以 `file://` 加载解压目录的 `index.html`，`window.GeoApp` 就绪，12 个全局模块无缺失，初始示例 4 个点载入；执行「点 D (2, 3) / 点 E (0, 3) / 线段 DE / 三角形 ADE」后为 6 点 4 图形，验证状态 `underconstrained`（示例本身含自由点，符合预期），控制台无错误。
+- 校验和文件：`release/nl2geometry-v2.0.0.sha256.txt`。
+
+## 7. 架构（未变）
 
 ```text
 命令 / 引导 / 自然语言 / 画布
-              │
-              ▼
-        标准 Action 列表
-              │
-              ▼
-        Action Engine
-    ├─ Schema 批量预验证
-    ├─ Action 格式与处理器注册检查
-    └─ 按执行顺序模拟依赖
-              │
-              ▼
-        获取快照（预验证后）
-              │
-              ▼
-        原子事务执行
-              │
-      成功提交 / 失败回滚
-              │
-              ▼
-        Geometry State
-              │
-              ▼
-        Geometry Solver
-              │
-              ▼
-       Geometry Validator
-              │
-              ▼
-        Validation State
-              │
-              ▼
-          UI 与 SVG
+        → 标准 Action 列表
+        → Action Engine（Schema 批量预验证 → 快照 → 原子事务 → 成功提交 / 失败回滚）
+        → Geometry State → Geometry Solver → Geometry Validator
+        → Validation State → UI 与 SVG
 ```
 
-## 4. Geometry Validator 接入
+- `js/core/action-engine.js`：唯一执行事务入口，未知类型与处理器注册检查。
+- `js/core/action-schema.js`：参数与语义预验证，普通 legacy 一律拒绝。
+- `js/core/dsl.js`：中英文命令编译，旧项目迁移编译。
+- `js/core/geometry-validator.js`：统一容差、退化与冲突判定。
+- `js/app.js`：UI、画布、事件、Action 处理器与应用状态（仍是最大的单文件）。
 
-- 每次 Action 批次成功并改变几何后自动验证。
-- 拖动过程约 140ms 节流验证，拖动结束通过 `movePoint` Action 完整验证。
-- 撤销、重做、历史回退、项目导入、新建项目、页面恢复自动保存后重新验证。
-- 属性面板展示状态、错误数、警告数、具体问题与涉及对象，可点击定位。
-- UI 不重新计算数学状态，只读取 `validationState`。
+## 8. 旧版 ZIP 的用途与差异（保留，不再分发）
 
-## 5. legacy 兼容策略
+| 文件 | 日期 | 内容 | 与当前源码的差异 | 处置 |
+|---|---|---|---|---|
+| `nl2geometry-final.zip` | 2026-12-08 21:48 | 49 个文件 | 14 个文件内容不同（`js/app.js`、`js/core/dsl.js`、`js/core/action-schema.js`、`js/core/geometry-solver.js`、`js/nl/nl-actions.js`、`js/codegen/python.js`、`package.json` 与 4 个测试）；缺 `requirements.txt`、`tests/env-check.js` | 12-08 的交付快照，保留追溯 |
+| `.trae-html-share-packages/math-geometry-board/index.html.zip` | 2026-12-07 14:01 | 34 个文件 | 16 个文件内容不同，且缺 17 个文件（含 `js/core/action-engine.js`、`js/core/geometry-validator.js`、`js/history/history.js`、`js/storage/storage.js`） | TRAE 分享面板的早期导出，**不要分发** |
 
-- 普通 DSL 不产生 `legacy`：未知命令、非法等式、未知中文命令直接报错。
-- `Action Schema` 拒绝普通 legacy Action。
-- 旧项目迁移入口 `loadProjectData({ commands })`：
-  1. 识别旧格式。
-  2. `GeoDSL.compileLegacyCommands()` 编译为标准 Action。
-  3. Schema 预验证。
-  4. 原子执行。
-- 迁移 Action 标记 `source: "legacy"`、`compat: "legacy-migration"`。
-- 迁移失败恢复原状态，不污染当前项目。
-
-## 6. 浏览器测试环境
-
-- `npm install` 只安装 `playwright-core`。
-- 复用本机 Microsoft Edge；非默认路径设置 `EDGE_PATH`。
-- `npm test` 运行单元、Python 诊断、DSL 集成、浏览器 E2E。
-- 缺少依赖或浏览器时退出码为 `2`，跳过不计为通过。
-
-## 7. 完整测试结果
-
-| 测试 | 通过 | 失败 | 跳过 |
-|---|---:|---:|---:|
-| 单元测试（17 个套件） | 172 | 0 | 0 |
-| DSL 集成测试 | 35 | 0 | 0 |
-| 浏览器 E2E | 122 | 0 | 0 |
-| 合计 | 329 | 0 | 0 |
-
-`npm test` 四部分结果均为 `pass`。
-
-## 8. Python 独立运行结果
-
-- 解释器：Python 3.13.2
-- Matplotlib：3.10.8
-- 中文字体：Microsoft YaHei、SimHei
-- 语法检查：PASS
-- 独立运行：PASS
-- stderr：空
-
-生成代码已加入：
-
-- 可用中文字体探测与 `DejaVu Sans` 回退。
-- 无显示环境自动使用 `Agg` 后端。
-- 渲染前 `fig.canvas.draw()`，让绘制问题在构建阶段暴露。
-- 无界面后端下 `main()` 返回 `(fig, ax)`，避免 `plt.show()` 警告。
+两者都不是当前版本，统一以 `release/nl2geometry-v2.0.0.zip` 为准。
 
 ## 9. 尚未解决
 
-- 普通用户输入中仍可能存在极少数未覆盖的旧写法，只能通过旧项目迁移入口处理。
-- Validator 没有“圆与圆交点”Action，相关关系测试直接覆盖 GeoCore 算法。
+- `js/app.js` 仍约 7100 行，渲染、事件、面板与 Action 处理器未拆分（P1 范围）。
+- 讲义模块内含第二套几何原语实现，与 `js/core/geo-core.js` 存在分叉风险（P1 范围）。
+- Validator 没有「圆与圆 / 直线与圆交点」Action，相关关系测试直接覆盖 GeoCore 算法。
 - E2E 依赖 Windows + Microsoft Edge，尚未配置 CI。
-- `app.js` 仍约 7500 行，渲染、事件与面板逻辑尚未拆分。
-- 拖动验证使用固定 140ms 节流，未按文档规模自适应。
-
-## 10. 下一阶段建议
-
-1. 拆分 `renderer`、属性面板与画布事件处理。
-2. 增加圆与圆、直线与圆交点的标准 Action 与验证。
-3. 配置 GitHub Actions 或其他 CI，安装浏览器并运行 `npm test`。
-4. 增加大文档性能测试与自适应验证节流。
-5. 继续减少 legacy 迁移覆盖面，最终只保留项目格式迁移。
+- 拖动验证固定 140 ms 节流，未按文档规模自适应。
+- 普通用户输入中仍可能存在极少数未覆盖的旧写法，只能通过旧项目迁移入口处理。

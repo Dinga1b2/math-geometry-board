@@ -9,7 +9,8 @@
     "test:unit": "node tests/run-unit.js",
     "test:python": "node tests/verify-python.js",
     "test:dsl": "node tests/dsl-integration.test.js",
-    "test:e2e": "node tests/e2e.test.js"
+    "test:e2e": "node tests/e2e.test.js",
+    "package": "node tools/package-release.js"
   },
   "engines": {
     "node": ">=18"

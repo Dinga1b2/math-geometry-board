@@ -21,6 +21,31 @@ npm install
 $env:EDGE_PATH = "D:\Program Files\Microsoft\Edge\Application\msedge.exe"
 ```
 
+Python 依赖只为验证「导出的 Python 绘图程序」：
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+## Python 解释器的选择顺序
+
+本机常存在多个 Python（例如工具链自带解释器排在 PATH 前面但没装 matplotlib）。
+`tests/env-check.js` 按固定顺序解析解释器，不再依赖 PATH 的偶然顺序：
+
+1. `PYTHON` 环境变量（显式指定，**具有权威性：不可用即报错，不回退**）。
+2. 项目内 `.venv`（`python -m venv .venv` 创建）。
+3. Windows `py -3` 启动器。
+4. PATH 上的 `python`。
+5. 已知安装目录（`%LOCALAPPDATA%\Programs\Python\Python3*` 等）。
+
+判定「就绪」需要同时满足：Python >= 3.9 且能真实 `import matplotlib`。
+
+显式指定解释器（推荐，避免解释器竞争）：
+
+```powershell
+$env:PYTHON = "C:\Users\<用户名>\AppData\Local\Programs\Python\Python313\python.exe"
+```
+
 ## 运行全部测试
 
 ```bash
@@ -29,33 +54,33 @@ npm test
 
 执行顺序：
 
-1. 全部单元测试。
-2. Python 独立运行诊断。
-3. DSL 原子性集成测试。
-4. 浏览器 E2E。
+1. Python 测试环境检查（`tests/env-check.js`）。
+2. 全部单元测试。
+3. Python 独立运行诊断。
+4. DSL 原子性集成测试。
+5. 浏览器 E2E。
 
 ## 单独运行
 
 ```bash
+npm run test:env    # 只检查 Python 测试环境
 npm run test:unit   # 单元测试
 npm run test:python # Python 语法、运行、Matplotlib 与中文字体诊断
 npm run test:dsl    # DSL 集成测试
 npm run test:e2e    # 浏览器 E2E
 ```
 
-Python 路径可通过 `PYTHON` 环境变量指定：
+## 失败与跳过
 
-```powershell
-$env:PYTHON = "C:\Python313\python.exe"
-```
+- 缺少 `playwright-core` 或 Microsoft Edge 时，浏览器测试输出 `SKIP` 并以退出码 `2` 结束。
+- Python 环境缺失（无解释器、版本过低、无 matplotlib）由 `env-check.js` 单独上报，退出码 `2`，安装提示会打印缺什么。
+- 任何跳过 / 环境缺失都不计为通过：`npm test` 检测到时以退出码 `2` 结束；真实失败以退出码 `1` 结束，且失败优先于缺失上报。
+- 单元测试不会因为环境缺失而自动通过：`core.test.js` 的独立运行用例在环境不就绪时明确失败并给出解释器路径与安装方式。
 
-## 跳过处理
-
-缺少 `playwright-core` 或 Microsoft Edge 时，浏览器测试会输出 `SKIP` 并以退出码 `2` 结束。
-`npm test` 只要检测到跳过就会以非零退出码结束，跳过不计为通过。
 
 ## 测试范围
 
+- Python 测试环境解析（解释器来源、版本、matplotlib、中文字体）。
 - 几何核心、求解器、验证器。
 - Action Schema、Action Engine、原子事务。
 - DSL 中文/英文命令与旧项目迁移。
