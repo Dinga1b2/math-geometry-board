@@ -481,6 +481,11 @@ function assert(cond, message) {
     await page.locator('#guideSession input[data-guide-key="value"]').fill('5');
     await page.locator('[data-guide-action="finish"]').click();
     await page.waitForTimeout(250);
+    // A、B 是带坐标的手绘点，定长会改写 B 的定义，需要显式授权
+    if (await page.locator('[data-redefine="confirm"]').count()) {
+      await page.locator('[data-redefine="confirm"]').click();
+      await page.waitForTimeout(300);
+    }
     const distanceGuide = await page.evaluate(() => ({
       conds: window.GeoApp.state.conditions.map((c) => ({ kind: c.kind, a: c.a, b: c.b, value: c.value })),
       positions: window.GeoApp.getPositions()
@@ -757,7 +762,7 @@ function assert(cond, message) {
     await page.evaluate(() => {
       const api = window.GeoApp;
       api.newProject();
-      api.executeText('点 A (0,0)\n点 B (3,0)\nAB=3', {});
+      api.executeText('点 A (0,0)\n点 B (3,0)\nAB=3', { allowRedefine: true });
     });
     await page.waitForTimeout(220);
     const constrainedScale = await page.evaluate(() => window.GeoApp.state.view.scale);
@@ -1042,25 +1047,36 @@ function assert(cond, message) {
       warningPoints >= 3 && /未处理/.test(warningStatus),
       JSON.stringify({ warningEnabled, warningPreview, warningStatus, warningPoints }));
 
-    await page.evaluate(() => window.GeoApp.newProject());
-    await page.locator('#nlInput').fill('在△ABC中，AB=5，BC=5，AC=5。');
-    await page.locator('#nlParseBtn').click();
+    // 整批失败仍要完整回滚：用会触发依赖环的定长（Schema 通过、handler 失败）
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A 0 0\npoint B 4 0', { allowRedefine: true });
+      api.executeText('AB=5', { allowRedefine: true });
+    });
     await page.waitForTimeout(220);
-    const atomicEnabled = await page.locator('#nlApplyBtn').isEnabled();
     const atomicStatusBefore = await page.evaluate(() => window.GeoApp.validation().status);
-    await page.locator('#nlApplyBtn').click();
-    await page.waitForTimeout(300);
-    const atomic = await page.evaluate(() => ({
-      points: [...window.GeoApp.state.points.keys()],
-      shapes: window.GeoApp.state.shapes.length,
-      last: window.GeoApp.lastActionBatch(),
-      validation: window.GeoApp.validation().status
-    }));
-    const atomicStatus = await page.locator('#nlStatus').textContent();
-    check('自然语言整批失败会完整回滚',
-      atomicEnabled && atomic.points.length === 0 && atomic.shapes === 0 &&
-      atomic.last && atomic.last.rolledBack && /回滚/.test(atomicStatus),
-      JSON.stringify({ atomicEnabled, atomic, atomicStatus }));
+    const atomic = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const before = {
+        points: [...api.state.points.values()].map((p) => p.name + ':' + p.type).join(','),
+        conds: api.state.conditions.length
+      };
+      const r = api.executeActions([{ type: 'setDistance', a: 'B', b: 'A', value: 3 }],
+        { label: '原子回滚测试', atomic: true, allowRedefine: true });
+      return {
+        before,
+        errors: r.errors.map((e) => e.error),
+        rolledBack: !!r.rolledBack,
+        points: [...api.state.points.values()].map((p) => p.name + ':' + p.type).join(','),
+        conds: api.state.conditions.length,
+        validation: api.validation().status
+      };
+    });
+    check('整批失败会完整回滚',
+      atomic.errors.length > 0 && atomic.rolledBack &&
+      atomic.points === atomic.before.points && atomic.conds === atomic.before.conds,
+      JSON.stringify(atomic));
     check('原子回滚后验证状态与回滚前一致',
       atomic.validation === atomicStatusBefore,
       JSON.stringify({ before: atomicStatusBefore, after: atomic.validation }));
@@ -1278,7 +1294,7 @@ function assert(cond, message) {
     await page.evaluate(() => {
       const api = window.GeoApp;
       api.newProject();
-      api.executeText('point A 0 0\npoint B 4 0\npoint C 0 3\ntriangle ABC\nmidpoint D AB\nfoot E C AB\nsegment CE\ndistance AB 4\npoint P free 1 2\nsegment AP\nmidpoint Q AP', {});
+      api.executeText('point A 0 0\npoint B 4 0\npoint C 0 3\ntriangle ABC\nmidpoint D AB\nfoot E C AB\nsegment CE\ndistance AB 4\npoint P free 1 2\nsegment AP\nmidpoint Q AP', { allowRedefine: true });
     });
     await page.waitForTimeout(250);
     const handoutHtml = await page.evaluate(() => window.GeoApp.buildHandout());
@@ -1578,6 +1594,1404 @@ function assert(cond, message) {
       return { before, after };
     });
     check('移动端双指张开放大画布', pinch.after > pinch.before * 1.5, JSON.stringify(pinch));
+
+    /* ---------- 引导多候选：必须由用户选择 ---------- */
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A 0 0\npoint B 4 0\npoint C 0 3\npoint D 4 3\nsegment AB\nsegment CD', {});
+    });
+    await page.locator('[data-dock="input"]').click();
+    await page.locator('[data-mode="guide"]').click();
+    await page.locator('[data-guide-op="midpoint"]').click();
+    await page.waitForTimeout(200);
+    const multiSelect = await page.evaluate(() => {
+      const sel = document.querySelector('#guideSession select[data-guide-key="segment"]');
+      return { value: sel.value, first: sel.options[0].textContent, count: sel.options.length };
+    });
+    check('引导多候选不默认选择',
+      multiSelect.value === '' && /请选择/.test(multiSelect.first) && multiSelect.count === 3,
+      JSON.stringify(multiSelect));
+    await page.locator('[data-guide-action="next"]').click();
+    await page.waitForTimeout(150);
+    check('引导未选择时阻止下一步',
+      /请填写/.test(await page.locator('#guideError').textContent()));
+    await page.locator('#guideSession select[data-guide-key="segment"]').selectOption('CD');
+    await page.locator('[data-guide-action="next"]').click();
+    await page.waitForTimeout(120);
+    await page.locator('#guideSession input[data-guide-key="name"]').fill('M');
+    await page.locator('[data-guide-action="finish"]').click();
+    await page.waitForTimeout(250);
+    const midChoice = await page.evaluate(() => {
+      const m = window.__geo.state.points.get('M');
+      return m ? { type: m.type, a: m.a, b: m.b } : null;
+    });
+    check('引导按用户选择的对象构造',
+      midChoice && midChoice.type === 'mid' && midChoice.a === 'C' && midChoice.b === 'D',
+      JSON.stringify(midChoice));
+
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A 0 0\npoint B 4 0\nsegment AB', {});
+    });
+    await page.locator('[data-guide-op="midpoint"]').click();
+    await page.waitForTimeout(200);
+    check('引导唯一候选时自动填入',
+      (await page.evaluate(() => document.querySelector('#guideSession select[data-guide-key="segment"]').value)) === 'AB');
+    await page.locator('[data-guide-action="cancel"]').click();
+    await page.waitForTimeout(120);
+
+    /* ---------- 手绘点保护与显式授权 ---------- */
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A (0, 0)\npoint B (3, 4)', {});
+    });
+    await page.locator('#nlInput').fill('AB=6');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(200);
+    await page.locator('#nlApplyBtn').click();
+    await page.waitForTimeout(250);
+    const guarded = await page.evaluate(() => ({
+      type: window.__geo.state.points.get('B').type,
+      x: window.__geo.state.points.get('B').x,
+      bar: !!document.querySelector('.redefine-confirm')
+    }));
+    check('手绘定点不被静默改写',
+      guarded.type === 'fixed' && guarded.bar && Math.abs(guarded.x - 3) < 1e-9,
+      JSON.stringify(guarded));
+
+    await page.locator('[data-redefine="cancel"]').click();
+    await page.waitForTimeout(200);
+    const cancelled = await page.evaluate(() => ({
+      type: window.__geo.state.points.get('B').type,
+      bar: !!document.querySelector('.redefine-confirm')
+    }));
+    check('取消授权保持原点定义', cancelled.type === 'fixed' && !cancelled.bar, JSON.stringify(cancelled));
+
+    await page.locator('#nlApplyBtn').click();
+    await page.waitForTimeout(250);
+    await page.locator('[data-redefine="confirm"]').click();
+    await page.waitForTimeout(300);
+    const authorized = await page.evaluate(() => ({
+      type: window.__geo.state.points.get('B').type,
+      bar: !!document.querySelector('.redefine-confirm'),
+      label: (window.GeoApp.history().slice(-1)[0] || {}).label
+    }));
+    check('显式授权后才改写点定义',
+      authorized.type === 'dist' && !authorized.bar && /自然语言/.test(authorized.label || ''),
+      JSON.stringify(authorized));
+
+    /* ---------- 多条待确认并存与逐条授权 ---------- */
+    await page.locator('[data-dock="input"]').click();
+    await page.locator('[data-mode="command"]').click();
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A 0 0\npoint B 3 0\npoint C 0 3', { allowRedefine: true });
+      document.querySelectorAll('.redefine-confirm').forEach((el) => el.remove());
+    });
+    await page.locator('#cmdInput').fill('AB=6');
+    await page.locator('#addBtn').click();
+    await page.waitForTimeout(250);
+    await page.locator('#nlInput').fill('AC=5');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(180);
+    await page.locator('#nlApplyBtn').click();
+    await page.waitForTimeout(250);
+    const twoBars = await page.evaluate(() => ({
+      count: document.querySelectorAll('.redefine-confirm').length,
+      ids: [...document.querySelectorAll('.redefine-confirm')].map((el) => el.dataset.redefineId),
+      texts: [...document.querySelectorAll('.redefine-confirm span')].map((el) => el.textContent)
+    }));
+    check('多条待确认并存且各自独立',
+      twoBars.count === 2 && new Set(twoBars.ids).size === 2 &&
+      twoBars.texts.some((t) => /点 B/.test(t)) && twoBars.texts.some((t) => /点 C/.test(t)),
+      JSON.stringify(twoBars));
+
+    await page.evaluate(() => {
+      const btn = document.querySelector('#msg .redefine-confirm [data-redefine="confirm"]');
+      if (btn) btn.click();
+    });
+    await page.waitForTimeout(300);
+    const afterFirstBar = await page.evaluate(() => ({
+      types: [...window.__geo.state.points.values()].map((p) => p.name + ':' + p.type),
+      bars: document.querySelectorAll('.redefine-confirm').length
+    }));
+    check('确认一条只改写对应点，另一条仍保留',
+      afterFirstBar.types.includes('B:dist') && afterFirstBar.types.includes('C:fixed') &&
+      afterFirstBar.bars === 1,
+      JSON.stringify(afterFirstBar));
+
+    await page.evaluate(() => {
+      const btn = document.querySelector('.redefine-confirm [data-redefine="confirm"]');
+      if (btn) btn.click();
+    });
+    await page.waitForTimeout(300);
+    const afterSecondBar = await page.evaluate(() => ({
+      types: [...window.__geo.state.points.values()].map((p) => p.name + ':' + p.type),
+      bars: document.querySelectorAll('.redefine-confirm').length
+    }));
+    check('确认第二条后全部生效', afterSecondBar.types.includes('C:dist') && afterSecondBar.bars === 0,
+      JSON.stringify(afterSecondBar));
+
+    /* ---------- 旧项目缺少坐标文本仍受保护 ---------- */
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A 0 0\npoint B 3 0', { allowRedefine: true });
+      const project = {
+        format: 'nl2geometry',
+        version: '2.0.0',
+        document: api.getDocument(),
+        snapshot: api.snapshot()
+      };
+      // 模拟“旧项目”：既无坐标文本、也无来源标记
+      project.snapshot.points.forEach((pt) => { delete pt.exactX; delete pt.exactY; delete pt.manual; });
+      (project.document.objects || []).forEach((obj) => {
+        if (obj.params) { delete obj.params.exactX; delete obj.params.exactY; delete obj.params.manual; }
+      });
+      api.newProject();
+      api.loadProjectData(project);
+    });
+    await page.waitForTimeout(300);
+    const legacyLoaded = await page.evaluate(() =>
+      [...window.__geo.state.points.values()].map((p) => p.name + ':' + p.type + (p.exactX === undefined ? ':noexact' : ':exact')));
+    await page.locator('#nlInput').fill('AB=6');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(180);
+    await page.locator('#nlApplyBtn').click();
+    await page.waitForTimeout(250);
+    const legacyGuarded = await page.evaluate(() => ({
+      bar: !!document.querySelector('.redefine-confirm'),
+      types: [...window.__geo.state.points.values()].map((p) => p.name + ':' + p.type),
+      kinds: [...document.querySelectorAll('.redefine-row')].map((row) => row.textContent.replace(/s+/g, ' ')),
+      manualFlags: [...window.__geo.state.points.values()].map((p) => p.name + ':' + String(p.manual))
+    }));
+    check('旧项目缺少坐标文本：不再伪装成手绘点，但仍受保护',
+      legacyLoaded.every((t) => /:noexact$/.test(t)) &&
+      legacyGuarded.bar && legacyGuarded.types.includes('B:fixed') &&
+      legacyGuarded.kinds.some((t) => /历史定点升级/.test(t) && /B/.test(t)) &&
+      legacyGuarded.manualFlags.every((t) => /:false$/.test(t)),
+      JSON.stringify({ legacyLoaded, legacyGuarded }));
+    await page.evaluate(() => {
+      document.querySelectorAll('.redefine-confirm').forEach((el) => el.remove());
+    });
+
+    /* ---------- 重复定长按冲突处理 ---------- */
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A 0 0\npoint B 4 0', { allowRedefine: true });
+    });
+    await page.locator('#cmdInput').fill('AB=5');
+    await page.locator('#addBtn').click();
+    await page.waitForTimeout(200);
+    await page.evaluate(() => {
+      const btn = document.querySelector('#msg .redefine-confirm [data-redefine="confirm"]');
+      if (btn) btn.click();
+    });
+    await page.waitForTimeout(250);
+    await page.locator('#cmdInput').fill('AB=7');
+    await page.locator('#addBtn').click();
+    await page.waitForTimeout(250);
+    const dupLen = await page.evaluate(() => ({
+      conds: window.GeoApp.state.conditions.map((c) => ({ kind: c.kind, value: c.value })),
+      msg: (document.querySelector('#msg').textContent || '')
+    }));
+    check('重复定长报冲突且不覆盖原值',
+      dupLen.conds.length === 1 && Math.abs(dupLen.conds[0].value - 5) < 1e-9 && /冲突/.test(dupLen.msg),
+      JSON.stringify(dupLen));
+
+    /* ---------- 换行分隔的自然语言 ---------- */
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('三角形ABC中\nD是AB的中点\nE是AC的中点\n连接DE');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(200);
+    const newlineEnabled = await page.locator('#nlApplyBtn').isEnabled();
+    await page.locator('#nlApplyBtn').click();
+    await page.waitForTimeout(300);
+    const newlineResult = await page.evaluate(() => ({
+      types: [...window.__geo.state.points.values()].map((p) => p.name + ':' + p.type),
+      shapes: window.__geo.state.shapes.map((s) => s.type)
+    }));
+    check('换行分隔的多条件可应用且中位线正确',
+      newlineEnabled && newlineResult.types.includes('D:mid') && newlineResult.types.includes('E:mid'),
+      JSON.stringify(newlineResult));
+
+    /* ---------- 同心圆必须明确指定 ---------- */
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point O 0 0\n圆 O 3\n圆 O 4', { allowRedefine: true });
+    });
+    await page.locator('#cmdInput').fill('动点P在圆O上');
+    await page.locator('#addBtn').click();
+    await page.waitForTimeout(220);
+    const ambiguousCircle = await page.evaluate(() => ({
+      hasP: !!window.__geo.state.points.get('P'),
+      msg: document.querySelector('#msg').textContent || ''
+    }));
+    check('同心圆未指定半径时拒绝创建',
+      !ambiguousCircle.hasP && /同心圆/.test(ambiguousCircle.msg),
+      JSON.stringify(ambiguousCircle));
+
+    await page.locator('#cmdInput').fill('动点P在圆O(4)上');
+    await page.locator('#addBtn').click();
+    await page.waitForTimeout(220);
+    const scopedCircle = await page.evaluate(() => {
+      const pt = window.__geo.state.points.get('P');
+      return pt ? { type: pt.type, center: pt.center, radius: pt.radius } : null;
+    });
+    check('同心圆按半径指定后创建',
+      scopedCircle && scopedCircle.type === 'onCircle' && Math.abs(scopedCircle.radius - 4) < 1e-9,
+      JSON.stringify(scopedCircle));
+
+    await page.locator('[data-dock="input"]').click();
+    await page.locator('[data-mode="guide"]').click();
+    await page.locator('[data-guide-op="onCircle"]').click();
+    await page.waitForTimeout(180);
+    await page.locator('[data-guide-action="next"]').click();
+    await page.waitForTimeout(150);
+    const guideCircleOpts = await page.evaluate(() => {
+      const sel = document.querySelector('#guideSession select[data-guide-key="center"]');
+      return { value: sel.value, options: [...sel.options].map((o) => o.value + '=' + o.textContent) };
+    });
+    check('引导同心圆按半径区分且不预选',
+      guideCircleOpts.value === '' &&
+      guideCircleOpts.options.some((t) => /^O\|3=.*半径/.test(t)) &&
+      guideCircleOpts.options.some((t) => /^O\|4=.*半径/.test(t)),
+      JSON.stringify(guideCircleOpts));
+    await page.locator('#guideSession select[data-guide-key="center"]').selectOption('O|4');
+    await page.locator('[data-guide-action="finish"]').click();
+    await page.waitForTimeout(250);
+    const guidedCircle = await page.evaluate(() => {
+      const pt = [...window.__geo.state.points.values()].find((x) => x.type === 'onCircle');
+      return pt ? { center: pt.center, radius: pt.radius } : null;
+    });
+    check('引导按所选半径创建圆周动点',
+      guidedCircle && guidedCircle.center === 'O' && Math.abs(guidedCircle.radius - 4) < 1e-9,
+      JSON.stringify(guidedCircle));
+
+    /* ---------- 交点两条直线互斥 ---------- */
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A 0 0\npoint B 4 0\npoint C 1 -2\npoint D 1 2\nsegment AB\nsegment CD', { allowRedefine: true });
+    });
+    await page.locator('[data-guide-op="intersection"]').click();
+    await page.waitForTimeout(180);
+    await page.locator('#guideSession select[data-guide-key="line1"]').selectOption('AB');
+    await page.locator('[data-guide-action="next"]').click();
+    await page.waitForTimeout(150);
+    const interSecond = await page.evaluate(() => {
+      const sel = document.querySelector('#guideSession select[data-guide-key="line2"]');
+      return { value: sel.value, options: [...sel.options].map((o) => o.value).filter(Boolean) };
+    });
+    check('交点第二步排除已选直线',
+      !interSecond.options.includes('AB') && interSecond.options.includes('CD'),
+      JSON.stringify(interSecond));
+
+    await page.locator('#guideSession select[data-guide-key="line2"]').selectOption('CD');
+    await page.locator('[data-guide-action="next"]').click();
+    await page.waitForTimeout(150);
+    await page.locator('[data-guide-action="finish"]').click();
+    await page.waitForTimeout(250);
+    const interPoint = await page.evaluate(() => {
+      const pt = [...window.__geo.state.points.values()].find((x) => x.type === 'inter');
+      return pt ? { a: pt.a, b: pt.b, c: pt.c, d: pt.d } : null;
+    });
+    check('交点按两条不同直线构造',
+      interPoint && interPoint.a === 'A' && interPoint.b === 'B' &&
+      interPoint.c === 'C' && interPoint.d === 'D',
+      JSON.stringify(interPoint));
+
+    /* ---------- 内置 NL 示例：角度不再污染长度 ---------- */
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('[data-nl-example="rightTriangle"]').click();
+    await page.waitForTimeout(250);
+    const rtPreview = await page.locator('#nlPreview').textContent();
+    const rtEnabled = await page.locator('#nlApplyBtn').isEnabled();
+    await page.locator('#nlApplyBtn').click();
+    await page.waitForTimeout(300);
+    const rtState = await page.evaluate(() => ({
+      status: (document.getElementById('nlStatus') || {}).textContent || '',
+      conds: window.GeoApp.state.conditions.map((c) => ({ kind: c.kind, value: c.value }))
+    }));
+    check('内置直角示例可应用且不带 CB=90',
+      rtEnabled && /已应用/.test(rtState.status) &&
+      !/CB=90(?!°)/.test(rtPreview) &&
+      !rtState.conds.some((c) => c.kind === 'length' && c.value === 90) &&
+      rtState.conds.some((c) => c.kind === 'givenAngle' && c.value === 90) &&
+      rtState.conds.filter((c) => c.kind === 'length').length === 2,
+      JSON.stringify({ rtEnabled, preview: rtPreview.replace(/\s+/g, ' ').slice(0, 120), conds: rtState.conds }));
+
+    /* ---------- 历史点来源识别与安全升级 ---------- */
+    await page.locator('[data-dock="input"]').click();
+    await page.locator('[data-mode="command"]').click();
+    // 同批新建的点：允许直接被约束，不弹确认（ensure 不得把新点当历史点）
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      const same = api.executeText('三角形ABC\nAB=5', {});
+      window.__srcSame = { needConfirm: !!same.needConfirm, errors: same.errors.map((e) => e.error) };
+    });
+    await page.waitForTimeout(220);
+    const srcSame = await page.evaluate(() => window.__srcSame);
+    check('批次内新建的点不触发升级确认',
+      !srcSame.needConfirm && srcSame.errors.length === 0, JSON.stringify(srcSame));
+
+    // 跨批：历史定点升级 → 必须预览 + 确认
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('三角形ABC', {});
+    });
+    await page.locator('#cmdInput').fill('AB=5');
+    await page.locator('#addBtn').click();
+    await page.waitForTimeout(280);
+    const histBar = await page.evaluate(() => {
+      const el = document.querySelector('.redefine-confirm');
+      if (!el) return null;
+      const row = el.querySelector('.redefine-row');
+      return {
+        text: (row ? row.textContent : '').replace(/\s+/g, ' '),
+        label: (el.querySelector('[data-redefine="confirm"]') || {}).textContent,
+        rows: el.querySelectorAll('.redefine-row').length
+      };
+    });
+    check('历史定点升级展示原坐标、新坐标、位移与原因',
+      !!histBar && histBar.rows === 1 &&
+      /历史定点升级/.test(histBar.text) &&
+      /\(\s*3\s*,\s*-2\s*\)/.test(histBar.text) &&
+      /\(\s*2\s*,\s*-2\s*\)/.test(histBar.text) &&
+      /位移\s*1/.test(histBar.text) &&
+      /定长约束/.test(histBar.text) &&
+      /确认升级并提交/.test(histBar.label || ''),
+      JSON.stringify(histBar));
+
+    // 取消：模型零改动
+    const histBefore = await page.evaluate(() => ({
+      types: [...window.__geo.state.points.values()].map((p) => p.name + ':' + p.type).join(','),
+      conds: window.GeoApp.state.conditions.length,
+      hist: window.GeoApp.history().length
+    }));
+    await page.locator('[data-redefine="cancel"]').click();
+    await page.waitForTimeout(250);
+    const histCancel = await page.evaluate(() => ({
+      types: [...window.__geo.state.points.values()].map((p) => p.name + ':' + p.type).join(','),
+      conds: window.GeoApp.state.conditions.length,
+      hist: window.GeoApp.history().length,
+      bars: document.querySelectorAll('.redefine-confirm').length
+    }));
+    check('取消升级不修改模型',
+      histCancel.types === histBefore.types && histCancel.conds === histBefore.conds &&
+      histCancel.hist === histBefore.hist && histCancel.bars === 0,
+      JSON.stringify({ histBefore, histCancel }));
+
+    // 确认：同事务提交，可撤销
+    await page.locator('#cmdInput').fill('AB=5');
+    await page.locator('#addBtn').click();
+    await page.waitForTimeout(250);
+    await page.locator('[data-redefine="confirm"]').click();
+    await page.waitForTimeout(320);
+    const histConfirm = await page.evaluate(() => ({
+      types: [...window.__geo.state.points.values()].map((p) => p.name + ':' + p.type).join(','),
+      conds: window.GeoApp.state.conditions.map((c) => c.kind + ':' + c.value),
+      hist: window.GeoApp.history().length,
+      bars: document.querySelectorAll('.redefine-confirm').length
+    }));
+    check('确认后升级提交且只产生一条历史',
+      /B:dist/.test(histConfirm.types) && histConfirm.conds.includes('length:5') &&
+      histConfirm.hist === histBefore.hist + 1 && histConfirm.bars === 0,
+      JSON.stringify(histConfirm));
+
+    await page.evaluate(() => window.GeoApp.undo());
+    await page.waitForTimeout(280);
+    const histUndo = await page.evaluate(() => ({
+      type: window.__geo.state.points.get('B').type,
+      pos: window.GeoApp.getPositions().B
+    }));
+    check('撤销恢复历史定点与原坐标',
+      histUndo.type === 'fixed' && Math.abs(histUndo.pos.x - 3) < 1e-9 && Math.abs(histUndo.pos.y + 2) < 1e-9,
+      JSON.stringify(histUndo));
+
+    const histRebuild = await page.evaluate(() => {
+      const r = window.GeoApp.executeText('AB=5', {});
+      return { needConfirm: !!r.needConfirm, preview: (r.redefinePreview || []).map((x) => x.point + ':' + x.kind) };
+    });
+    check('撤销后保护状态可重建',
+      histRebuild.needConfirm && histRebuild.preview.includes('B:history-upgrade'),
+      JSON.stringify(histRebuild));
+
+    await page.evaluate(() => window.GeoApp.redo());
+    await page.waitForTimeout(280);
+    const histRedo = await page.evaluate(() => window.__geo.state.points.get('B').type);
+    check('重做恢复升级后的定义', histRedo === 'dist', histRedo);
+
+    await page.evaluate(() => window.GeoApp.undo());
+    await page.waitForTimeout(250);
+
+    // 项目加载后保护状态可重建
+    const loadedGuard = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('三角形ABC', {});
+      const project = {
+        format: 'nl2geometry',
+        version: '2.0.0',
+        document: api.getDocument(),
+        snapshot: api.snapshot()
+      };
+      project.snapshot.points.forEach((pt) => { delete pt.exactX; delete pt.exactY; });
+      api.newProject();
+      api.loadProjectData(project);
+      const r = api.executeText('AB=5', {});
+      return {
+        needConfirm: !!r.needConfirm,
+        preview: (r.redefinePreview || []).map((x) => x.point),
+        type: window.__geo.state.points.get('B').type
+      };
+    });
+    check('项目加载后历史定点保护可重建',
+      loadedGuard.needConfirm && loadedGuard.preview.includes('B') && loadedGuard.type === 'fixed',
+      JSON.stringify(loadedGuard));
+
+    // 手绘点仍走“手绘点改写”分支（与历史升级区分）
+    const manualKind = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A (0,0)\npoint B (3,4)', { allowRedefine: true });
+      const r = api.executeText('AB=6', {});
+      return {
+        needConfirm: !!r.needConfirm,
+        kind: (r.redefinePreview || []).map((x) => x.kind),
+        reason: (r.redefinePreview || []).map((x) => x.reason)
+      };
+    });
+    check('手绘点与历史定点使用不同升级标签',
+      manualKind.needConfirm && manualKind.kind.includes('manual') &&
+      manualKind.reason.some((t) => /定长约束/.test(t)),
+      JSON.stringify(manualKind));
+
+    // 历史已由构造定义的点不得被定长覆盖
+    const protectedConstruct = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A 0 0\npoint B 4 0', { allowRedefine: true });
+      api.executeText('midpoint D AB', {});
+      const r = api.executeText('AD=5', {});
+      return {
+        errors: r.errors.map((e) => e.error),
+        type: window.__geo.state.points.get('D').type,
+        needConfirm: !!r.needConfirm
+      };
+    });
+    check('历史构造定义不被定长静默覆盖',
+      protectedConstruct.type === 'mid' && !protectedConstruct.needConfirm &&
+      protectedConstruct.errors.some((t) => /已由中点确定|已由.*确定/.test(t)),
+      JSON.stringify(protectedConstruct));
+
+    // 多计划：覆盖全部待提交定义（不同点各一行）
+    const multiRows = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('三角形ABC', {});
+      const r = api.executeText('AB=5\nAC=3', {});
+      return {
+        needConfirm: !!r.needConfirm,
+        points: (r.redefinePreview || []).map((row) => row.point).sort(),
+        blockers: r.redefineBlockers || []
+      };
+    });
+    check('预览覆盖全部待提交定义',
+      multiRows.needConfirm && JSON.stringify(multiRows.points) === JSON.stringify(['B', 'C']) &&
+      multiRows.blockers.length === 0,
+      JSON.stringify(multiRows));
+
+    // 同点被两个定义要求：Phase A 在确认前就定权，只保留一条，另一条降级为断言
+    const conflictPlan = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('三角形ABC', {});
+      const r = api.executeText('AB=5\n∠ACB=30°', {});
+      return {
+        needConfirm: !!r.needConfirm,
+        blockers: r.redefineBlockers || [],
+        downgraded: (r.definitionPlan && r.definitionPlan.downgraded) || [],
+        previewPoints: (r.redefinePreview || []).map((row) => row.point),
+        conds: window.GeoApp.state.conditions.length
+      };
+    });
+    check('同点两定义由定义权规则先行化解',
+      conflictPlan.needConfirm && conflictPlan.blockers.length === 0 &&
+      conflictPlan.downgraded.length === 1 && conflictPlan.downgraded[0].label.startsWith('∠') &&
+      JSON.stringify(conflictPlan.previewPoints) === JSON.stringify(['B']) &&
+      conflictPlan.conds === 0,
+      JSON.stringify(conflictPlan));
+
+    await page.locator('#cmdInput').fill('AB=5\n∠ACB=30°');
+    await page.locator('#addBtn').click();
+    await page.waitForTimeout(280);
+    const downgradeBar = await page.evaluate(() => {
+      const el = document.querySelector('.redefine-confirm');
+      return {
+        rows: el ? el.querySelectorAll('.redefine-row').length : 0,
+        confirmButtons: document.querySelectorAll('.redefine-confirm [data-redefine="confirm"]').length,
+        text: el ? el.textContent.replace(/\s+/g, ' ') : ''
+      };
+    });
+    check('降级后确认条只覆盖留下的那条定义',
+      downgradeBar.rows === 1 && downgradeBar.confirmButtons === 1 && /点 B/.test(downgradeBar.text),
+      JSON.stringify(downgradeBar));
+    await page.evaluate(() => {
+      document.querySelectorAll('.redefine-confirm').forEach((el) => el.remove());
+    });
+
+    // 来源标记随项目保存/加载保持一致（新格式）
+    const originRoundTrip = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A (0,0)\npoint B (3,0)', { allowRedefine: true });
+      api.executeText('三角形DEF', {});
+      const project = {
+        format: 'nl2geometry',
+        version: '2.0.0',
+        document: api.getDocument(),
+        snapshot: api.snapshot()
+      };
+      const beforeFlags = [...window.__geo.state.points.values()]
+        .map((p) => p.name + ':' + String(p.manual)).sort();
+      api.newProject();
+      api.loadProjectData(project);
+      const afterFlags = [...window.__geo.state.points.values()]
+        .map((p) => p.name + ':' + String(p.manual)).sort();
+      const r = api.executeText('AB=6', {});
+      return {
+        beforeFlags,
+        afterFlags,
+        kind: (r.redefinePreview || []).map((row) => row.kind)
+      };
+    });
+    check('来源标记随保存加载保持一致',
+      JSON.stringify(originRoundTrip.beforeFlags) === JSON.stringify(originRoundTrip.afterFlags) &&
+      originRoundTrip.afterFlags.includes('A:true') && originRoundTrip.afterFlags.includes('D:false') &&
+      originRoundTrip.kind.includes('manual'),
+      JSON.stringify(originRoundTrip));
+
+    // 撤销后手绘点标记恢复
+    const undoManual = await page.evaluate(async () => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A (0,0)\npoint B (3,4)', { allowRedefine: true });
+      api.executeText('AB=6', { allowRedefine: true });
+      const upgraded = {
+        type: window.__geo.state.points.get('B').type,
+        manual: window.__geo.state.points.get('B').manual
+      };
+      api.undo();
+      const restored = {
+        type: window.__geo.state.points.get('B').type,
+        manual: window.__geo.state.points.get('B').manual
+      };
+      const again = api.executeText('AB=6', {});
+      return {
+        upgraded,
+        restored,
+        kind: (again.redefinePreview || []).map((row) => row.kind)
+      };
+    });
+    check('撤销后手绘点标记与保护同时恢复',
+      undoManual.upgraded.type === 'dist' && undoManual.upgraded.manual === false &&
+      undoManual.restored.type === 'fixed' && undoManual.restored.manual === true &&
+      undoManual.kind.includes('manual'),
+      JSON.stringify(undoManual));
+
+    /* ---------- Phase A：定义权选择 ---------- */
+    const phaseA = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const run = (text) => {
+        api.newProject();
+        const r = api.executeText(text, {});
+        return {
+          errors: (r.errors || []).map((e) => e.error),
+          changed: !!r.changed,
+          bases: ((r.definitionPlan || {}).bases || []).map((x) => x.id).sort(),
+          downgraded: ((r.definitionPlan || {}).downgraded || []).map((x) => x.label),
+          duplicates: ((r.definitionPlan || {}).duplicates || []).length,
+          types: [...api.state.points.values()].map((p) => p.name + ':' + p.type).sort().join(',')
+        };
+      };
+      return {
+        samePairDiffValue: run('三角形ABC\nAB=4\nAB=5'),
+        samePairSameValue: run('三角形ABC\nAB=4\nBA=4'),
+        diffTargetAB_CB5: run('三角形ABC\nAB=4\nCB=5'),
+        diffTargetAB_CB4: run('三角形ABC\nAB=4\nCB=4'),
+        sameTargetAD_BD: run('三角形ABC\nAD=3\nBD=4'),
+        shapeWins: run('正方形ABCD\nAC=3')
+      };
+    });
+    check('T39a 同 pair 异值 → 数学冲突',
+      phaseA.samePairDiffValue.errors.some((t) => /同时被指定为 4 与 5/.test(t)) &&
+      !phaseA.samePairDiffValue.changed,
+      JSON.stringify(phaseA.samePairDiffValue));
+    check('T39b 同 pair 同值 → 去重',
+      phaseA.samePairSameValue.errors.length === 0 &&
+      JSON.stringify(phaseA.samePairSameValue.bases) === JSON.stringify(['L:AB:4']) &&
+      phaseA.samePairSameValue.duplicates === 1,
+      JSON.stringify(phaseA.samePairSameValue));
+    check('T39c 不同 target（AB=4 与 CB=5）各自成 base',
+      phaseA.diffTargetAB_CB5.errors.length === 0 &&
+      JSON.stringify(phaseA.diffTargetAB_CB5.bases) === JSON.stringify(['L:AB:4', 'L:BC:5']) &&
+      phaseA.diffTargetAB_CB5.downgraded.length === 0 &&
+      /C:dist/.test(phaseA.diffTargetAB_CB5.types),
+      JSON.stringify(phaseA.diffTargetAB_CB5));
+    check('T39d 不同 target 同值（AB=4 与 CB=4）不算重复',
+      phaseA.diffTargetAB_CB4.errors.length === 0 &&
+      phaseA.diffTargetAB_CB4.duplicates === 0 &&
+      JSON.stringify(phaseA.diffTargetAB_CB4.bases) === JSON.stringify(['L:AB:4', 'L:BC:4']),
+      JSON.stringify(phaseA.diffTargetAB_CB4));
+    check('T39e 同 target 两条定长：ID 小者为 base、另一条降级',
+      phaseA.sameTargetAD_BD.errors.length === 0 &&
+      JSON.stringify(phaseA.sameTargetAD_BD.bases) === JSON.stringify(['L:AD:3']) &&
+      phaseA.sameTargetAD_BD.downgraded.length === 1 &&
+      /BD=4/.test(phaseA.sameTargetAD_BD.downgraded[0]) &&
+      /D:dist/.test(phaseA.sameTargetAD_BD.types),
+      JSON.stringify(phaseA.sameTargetAD_BD));
+    check('形状保权时定长被拒绝而非静默覆盖',
+      phaseA.shapeWins.errors.some((t) => /已由正方形/.test(t)) && !phaseA.shapeWins.changed,
+      JSON.stringify(phaseA.shapeWins));
+
+    // 不可降级类型失权：整项拒绝，绝不部分执行
+    const downgradeGuards = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const run = (text) => {
+        api.newProject();
+        const r = api.executeText(text, {});
+        return {
+          errors: (r.errors || []).map((e) => e.error),
+          changed: !!r.changed,
+          points: [...api.state.points.keys()],
+          types: [...api.state.points.values()].map((p) => p.name + ':' + p.type).sort().join(',')
+        };
+      };
+      return {
+        equalSegLoses: run('三角形ABC\nAB=CD\nAD=5'),
+        shapeLosesToMidpoint: run('正方形ABCD\n中点CAB')
+      };
+    });
+    check('等长条件失权 → 整项拒绝',
+      downgradeGuards.equalSegLoses.errors.some((t) => /无法降级|已拒绝/.test(t)) &&
+      !downgradeGuards.equalSegLoses.changed,
+      JSON.stringify(downgradeGuards.equalSegLoses));
+    check('形状多点定义失权 → 整项拒绝且无部分派生',
+      downgradeGuards.shapeLosesToMidpoint.errors.length > 0 &&
+      !downgradeGuards.shapeLosesToMidpoint.changed &&
+      downgradeGuards.shapeLosesToMidpoint.points.length === 0,
+      JSON.stringify(downgradeGuards.shapeLosesToMidpoint));
+
+    // 定义型动作的 6 种排列必须得到同一份定义权结果
+    const permResults = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const lines = ['AB=4', 'AC=3', '∠ACB=90°'];
+      const orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+      const round = (v) => Math.round(v * 1e6) / 1e6;
+      return orders.map((order) => {
+        api.newProject();
+        const text = '三角形ABC\n' + order.map((i) => lines[i]).join('\n');
+        const r = api.executeText(text, {});
+        const pos = api.getPositions();
+        return {
+          bases: ((r.definitionPlan || {}).bases || []).map((x) => x.id).sort(),
+          downgraded: ((r.definitionPlan || {}).downgraded || []).map((x) => x.label).sort(),
+          types: [...api.state.points.values()].map((p) => p.name + ':' + p.type).sort().join(','),
+          b: [round(pos.B.x), round(pos.B.y)],
+          c: [round(pos.C.x), round(pos.C.y)]
+        };
+      });
+    });
+    check('定义权结果与输入排列无关',
+      permResults.every((x) => JSON.stringify(x) === JSON.stringify(permResults[0])) &&
+      JSON.stringify(permResults[0].bases) === JSON.stringify(['L:AB:4', 'L:AC:3']) &&
+      permResults[0].downgraded.length === 1,
+      JSON.stringify(permResults));
+
+    // 跨批次：同 pair 不同值仍按数学冲突处理；历史构造不被覆盖
+    const crossBatch = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('三角形ABC', {});
+      api.executeText('AB=4', { allowRedefine: true });
+      const diff = api.executeText('AB=5', {});
+      const same = api.executeText('BA=4', {});
+      return {
+        diffErrors: diff.errors.map((e) => e.error),
+        sameErrors: same.errors.map((e) => e.error),
+        conds: api.state.conditions.map((c) => c.kind + ':' + c.value)
+      };
+    });
+    check('T42 跨批次同 pair 异值仍报数学冲突',
+      crossBatch.diffErrors.some((t) => /冲突/.test(t)) &&
+      crossBatch.sameErrors.length === 0 &&
+      JSON.stringify(crossBatch.conds) === JSON.stringify(['length:4']),
+      JSON.stringify(crossBatch));
+
+    /* ---------- Phase B：拓扑执行 ---------- */
+    const phaseBGuards = await page.evaluate(() => {
+      const api = window.GeoApp;
+      // 缺失父点：直接构造不带 autoPoints 的 Action
+      api.newProject();
+      const missBefore = [...api.state.points.keys()].sort().join(',');
+      const miss = api.executeActions([{ type: 'setDistance', a: 'X', b: 'Y', value: 3 }], { label: '缺失父点' });
+      const missAfter = [...api.state.points.keys()].sort().join(',');
+      // 循环依赖：两个中点互引
+      api.newProject();
+      api.executeText('point A 0 0\npoint D 4 0', { allowRedefine: true });
+      const cycleBefore = {
+        pts: [...api.state.points.keys()].sort().join(','),
+        conds: api.state.conditions.length,
+        hist: api.history().length,
+        validation: api.validation().status
+      };
+      const cycle = api.executeActions([
+        { type: 'createMidpoint', name: 'B', a: 'C', b: 'D' },
+        { type: 'createMidpoint', name: 'C', a: 'A', b: 'B' }
+      ], { label: '环测试' });
+      const cycleAfter = {
+        pts: [...api.state.points.keys()].sort().join(','),
+        conds: api.state.conditions.length,
+        hist: api.history().length,
+        validation: api.validation().status
+      };
+      return {
+        miss: { errors: miss.errors.map((e) => (e.code || '') + '|' + e.error), changed: !!miss.changed, same: missBefore === missAfter },
+        cycle: { errors: cycle.errors.map((e) => (e.code || '') + '|' + e.error), changed: !!cycle.changed, before: cycleBefore, after: cycleAfter }
+      };
+    });
+    check('缺失父点返回 E_NO_PARAM 且模型不变',
+      phaseBGuards.miss.errors.some((t) => /^E_NO_PARAM\|.*点 X/.test(t)) &&
+      !phaseBGuards.miss.changed && phaseBGuards.miss.same,
+      JSON.stringify(phaseBGuards.miss));
+    check('循环依赖返回 E_CYCLE 且模型/条件/历史/验证全部保留',
+      phaseBGuards.cycle.errors.some((t) => /^E_CYCLE\|/.test(t)) &&
+      !phaseBGuards.cycle.changed &&
+      JSON.stringify(phaseBGuards.cycle.before) === JSON.stringify(phaseBGuards.cycle.after),
+      JSON.stringify(phaseBGuards.cycle));
+
+    // 确定性排序：同一组 Action 的不同排列得到同一执行序列与同一几何
+    const phaseBOrder = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const A = () => ({ type: 'createPoint', name: 'A', x: 0, y: 0 });
+      const B = () => ({ type: 'createPoint', name: 'B', x: 4, y: 0 });
+      const S = () => ({ type: 'createSegment', a: 'A', b: 'B' });
+      const L = () => ({ type: 'setDistance', a: 'A', b: 'B', value: 4 });
+      const orders = [[A(), B(), S(), L()], [L(), A(), B(), S()], [S(), L(), B(), A()]];
+      const round = (v) => Math.round(v * 1e6) / 1e6;
+      const runs = orders.map((acts) => {
+        api.newProject();
+        const r = api.executeActions(acts, { label: '排序测试' });
+        const pos = api.getPositions();
+        return {
+          seq: (r.phaseB && r.phaseB.order ? r.phaseB.order : []).map((i) => {
+            const a = acts[i];
+            return a.type + ':' + (a.name || a.b || '');
+          }),
+          b: [round(pos.B && pos.B.x), round(pos.B && pos.B.y)],
+          types: [...api.state.points.values()].map((p) => p.name + ':' + p.type).sort().join(',')
+        };
+      });
+      return runs;
+    });
+    check('同层按 canonical ID 确定性排序',
+      phaseBOrder.every((x) => JSON.stringify(x.seq) === JSON.stringify(phaseBOrder[0].seq)) &&
+      phaseBOrder.every((x) => JSON.stringify(x.b) === JSON.stringify(phaseBOrder[0].b)) &&
+      phaseBOrder[0].seq[0].startsWith('createPoint') &&
+      phaseBOrder[0].seq.indexOf('createPoint:') === -1,
+      JSON.stringify(phaseBOrder));
+
+    // 角度交换：∠ACB 与 ∠BCA 等价，且镜像侧保持不变
+    const angleSwap = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const round = (v) => Math.round(v * 1e6) / 1e6;
+      const snap = () => {
+        const pos = api.getPositions();
+        return {
+          A: [round(pos.A.x), round(pos.A.y)],
+          B: [round(pos.B.x), round(pos.B.y)],
+          C: [round(pos.C.x), round(pos.C.y)],
+          types: [...api.state.points.values()].map((p) => p.name + ':' + p.type).sort().join(',')
+        };
+      };
+      api.newProject();
+      api.executeText('三角形ABC\n∠ACB=90°', {});
+      const acb = snap();
+      api.newProject();
+      api.executeText('三角形ABC\n∠BCA=90°', {});
+      const bca = snap();
+      const side = (by) => {
+        api.newProject();
+        api.executeText('point A 0 0\npoint C 3 0\npoint B 1 ' + by, { allowRedefine: true });
+        const before = api.getPositions();
+        const signBefore = Math.sign((before.A.x - before.C.x) * (before.B.y - before.C.y) -
+          (before.A.y - before.C.y) * (before.B.x - before.C.x));
+        api.executeText('∠ACB=90°', { allowRedefine: true });
+        const after = api.getPositions();
+        const v1 = { x: after.A.x - after.C.x, y: after.A.y - after.C.y };
+        const v2 = { x: after.B.x - after.C.x, y: after.B.y - after.C.y };
+        const cos = (v1.x * v2.x + v1.y * v2.y) / (Math.hypot(v1.x, v1.y) * Math.hypot(v2.x, v2.y));
+        const angle = Math.acos(Math.max(-1, Math.min(1, cos))) * 180 / Math.PI;
+        const signAfter = Math.sign(v1.x * v2.y - v1.y * v2.x);
+        return { signBefore, signAfter, angle: Math.round(angle * 1e6) / 1e6 };
+      };
+      return { acb, bca, up: side('2'), down: side('-2') };
+    });
+    check('∠ACB 与 ∠BCA 等价（交换两端不改变图形）',
+      JSON.stringify(angleSwap.acb) === JSON.stringify(angleSwap.bca),
+      JSON.stringify({ acb: angleSwap.acb, bca: angleSwap.bca }));
+    check('交换后角度方向与镜像侧保持',
+      Math.abs(angleSwap.up.angle - 90) < 1e-6 && Math.abs(angleSwap.down.angle - 90) < 1e-6 &&
+      angleSwap.up.signBefore === angleSwap.up.signAfter &&
+      angleSwap.down.signBefore === angleSwap.down.signAfter &&
+      angleSwap.up.signBefore !== angleSwap.down.signBefore,
+      JSON.stringify({ up: angleSwap.up, down: angleSwap.down }));
+
+    // Phase A 计划与 Action 索引映射：重复合并与降级不得串位
+    const planIndexing = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      const dup = api.executeText('点 A (0,0)\n点 B (3,0)\nAB=4\nBA=4', { allowRedefine: true });
+      const dupState = {
+        conds: api.state.conditions.map((c) => c.kind + ':' + c.value),
+        type: api.state.points.get('B').type,
+        duplicates: (dup.definitionPlan && dup.definitionPlan.duplicates || []).length
+      };
+      api.newProject();
+      api.executeText('三角形ABC', {});
+      const mixed = api.executeText('AB=5\n∠ACB=30°', { allowRedefine: true });
+      return {
+        dupState,
+        mixed: {
+          conds: api.state.conditions.map((c) => c.kind + ':' + c.value),
+          type: api.state.points.get('B').type,
+          downgraded: (mixed.definitionPlan && mixed.definitionPlan.downgraded || []).length
+        }
+      };
+    });
+    check('重复声明合并后只执行一条',
+      planIndexing.dupState.duplicates === 1 &&
+      JSON.stringify(planIndexing.dupState.conds) === JSON.stringify(['length:4']) &&
+      planIndexing.dupState.type === 'dist',
+      JSON.stringify(planIndexing.dupState));
+    check('降级动作不执行、索引不串位',
+      planIndexing.mixed.downgraded === 1 &&
+      JSON.stringify(planIndexing.mixed.conds) === JSON.stringify(['length:5']) &&
+      planIndexing.mixed.type === 'dist',
+      JSON.stringify(planIndexing.mixed));
+
+    /* ---------- Phase C：断言参数反解 ---------- */
+    const phaseC = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const round = (v) => (v == null ? null : Math.round(v * 1e6) / 1e6);
+      const measure = () => {
+        const pos = api.getPositions();
+        const d = (x, y) => (pos[x] && pos[y] ? round(Math.hypot(pos[y].x - pos[x].x, pos[y].y - pos[x].y)) : null);
+        const ang = (V, A, B) => {
+          if (!pos[V] || !pos[A] || !pos[B]) return null;
+          const v1 = { x: pos[A].x - pos[V].x, y: pos[A].y - pos[V].y };
+          const v2 = { x: pos[B].x - pos[V].x, y: pos[B].y - pos[V].y };
+          const c = (v1.x * v2.x + v1.y * v2.y) / (Math.hypot(v1.x, v1.y) * Math.hypot(v2.x, v2.y));
+          return round(Math.acos(Math.max(-1, Math.min(1, c))) * 180 / Math.PI);
+        };
+        return { AB: d('A', 'B'), AC: d('A', 'C'), BC: d('B', 'C'), BD: d('B', 'D'), AD: d('A', 'D'), angleC: ang('C', 'A', 'B') };
+      };
+      const run = (text) => {
+        api.newProject();
+        const r = api.executeText(text, {});
+        return {
+          errors: r.errors.map((e) => (e.code ? e.code + ':' : '') + e.error),
+          phaseC: r.phaseC || { solved: [], unsolved: [] },
+          m: measure(),
+          status: api.validation().status,
+          codes: [...new Set([...(api.validation().errors || []), ...(api.validation().warnings || [])].map((x) => x.code))]
+        };
+      };
+      const base = run('三角形ABC\nAB=4\nAC=3\n∠ACB=90°');
+      const reordered = run('三角形ABC\n∠ACB=90°\nAC=3\nAB=4');
+      const impossible = run('三角形ABC\nAB=4\nAC=5\n∠ACB=90°');
+      const lengthDown = run('三角形ABC\nAD=3\nBD=4');
+      // 镜像：初值在 AC 两侧，解出的 B 应留在原侧
+      const side = (y) => {
+        api.newProject();
+        api.executeText('point A 0 0\npoint C 3 0\npoint B 1 ' + y, { allowRedefine: true });
+        const before = api.getPositions();
+        const signBefore = Math.sign((before.A.x - before.C.x) * (before.B.y - before.C.y) -
+          (before.A.y - before.C.y) * (before.B.x - before.C.x));
+        api.executeText('∠ACB=90°', { allowRedefine: true });
+        const after = api.getPositions();
+        const signAfter = Math.sign((after.A.x - after.C.x) * (after.B.y - after.C.y) -
+          (after.A.y - after.C.y) * (after.B.x - after.C.x));
+        return { signBefore, signAfter };
+      };
+      return { base, reordered, impossible, lengthDown, up: side('2'), down: side('-2') };
+    });
+    check('Phase C 解出降级角度（∠C=90、BC=√7）',
+      phaseC.base.errors.length === 0 &&
+      phaseC.base.phaseC.solved.length === 1 && phaseC.base.phaseC.unsolved.length === 0 &&
+      Math.abs(phaseC.base.m.angleC - 90) < 1e-6 &&
+      Math.abs(phaseC.base.m.AB - 4) < 1e-6 && Math.abs(phaseC.base.m.AC - 3) < 1e-6 &&
+      Math.abs(phaseC.base.m.BC - Math.sqrt(7)) < 1e-5,
+      JSON.stringify(phaseC.base));
+    check('Phase C 结果与书写顺序无关',
+      JSON.stringify(phaseC.base.m) === JSON.stringify(phaseC.reordered.m) &&
+      phaseC.reordered.phaseC.solved.length === 1,
+      JSON.stringify({ base: phaseC.base.m, reordered: phaseC.reordered.m }));
+    check('数学无解时整批回滚并返回 E_NO_SOLUTION',
+      phaseC.impossible.errors.length === 1 &&
+      /E_NO_SOLUTION/.test(phaseC.impossible.errors[0]) &&
+      phaseC.impossible.phaseC.ok === false &&
+      phaseC.impossible.m.AB === null && phaseC.impossible.m.AC === null &&
+      phaseC.impossible.status === 'valid',
+      JSON.stringify(phaseC.impossible));
+    check('定长降级断言可被反解满足',
+      phaseC.lengthDown.phaseC.solved.length === 1 &&
+      Math.abs(phaseC.lengthDown.m.BD - 4) < 1e-6 &&
+      Math.abs(phaseC.lengthDown.m.AD - 3) < 1e-6,
+      JSON.stringify(phaseC.lengthDown));
+    check('反解保持镜像侧不翻转',
+      phaseC.up.signBefore === phaseC.up.signAfter &&
+      phaseC.down.signBefore === phaseC.down.signAfter &&
+      phaseC.up.signBefore !== phaseC.down.signBefore,
+      JSON.stringify({ up: phaseC.up, down: phaseC.down }));
+
+    /* ---------- Phase C.1：求解器可靠性 ---------- */
+    const phaseCHardening = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const snapshot = () => ({
+        pts: [...api.state.points.keys()].sort().join(','),
+        conds: JSON.stringify(api.state.conditions.map((c) => c.kind + ':' + c.value)),
+        hist: api.history().length,
+        validation: api.validation().status
+      });
+      const run = (text, opts) => {
+        api.newProject();
+        const before = snapshot();
+        const r = api.executeText(text, opts || {});
+        return {
+          errors: r.errors.map((e) => (e.code || '') + '|' + e.error),
+          phaseC: r.phaseC || null,
+          before,
+          after: snapshot()
+        };
+      };
+      // 参数争用：三条定长都盯着 D
+      const contend = run('三角形ABC\nAD=3\nBD=4\nCD=5');
+      // 输入排列：同一组断言的不同书写顺序
+      const perm = [
+        '三角形ABC\nAB=4\nAC=3\n∠ACB=90°',
+        '三角形ABC\n∠ACB=90°\nAC=3\nAB=4',
+        '三角形ABC\nAC=3\n∠ACB=90°\nAB=4'
+      ].map((t) => {
+        api.newProject();
+        const r = api.executeText(t, {});
+        const pos = api.getPositions();
+        const round = (v) => (v == null ? null : Math.round(v * 1e6) / 1e6);
+        return {
+          order: (r.phaseC && r.phaseC.order) || [],
+          solved: (r.phaseC && r.phaseC.solved) || [],
+          B: [round(pos.B && pos.B.x), round(pos.B && pos.B.y)]
+        };
+      });
+      // 既有约束失配：解 ∠C=90 会破坏已记录的 BC=5
+      const mismatch = run('三角形ABC\nAB=4\nBC=5\n∠ACB=90°');
+      // 预览与执行同源：需要确认时 Phase C 不得先跑
+      api.newProject();
+      api.executeText('三角形ABC', {});
+      const blocked = api.executeText('AB=5\n∠ACB=30°', {});
+      const blockedState = {
+        needConfirm: !!blocked.needConfirm,
+        phaseC: blocked.phaseC || null,
+        pts: [...api.state.points.values()].map((p) => p.name + ':' + p.type).sort().join(',')
+      };
+      return { contend, perm, mismatch, blockedState };
+    });
+
+    check('参数争用报 E_GREEDY_EXHAUSTED 并整批回滚',
+      phaseCHardening.contend.errors.length === 1 &&
+      /E_GREEDY_EXHAUSTED/.test(phaseCHardening.contend.errors[0]) &&
+      phaseCHardening.contend.phaseC && phaseCHardening.contend.phaseC.ok === false &&
+      JSON.stringify(phaseCHardening.contend.before) === JSON.stringify(phaseCHardening.contend.after),
+      JSON.stringify(phaseCHardening.contend));
+
+    check('断言按内容 ID 排序，结果与输入排列无关',
+      phaseCHardening.perm.every((x) => JSON.stringify(x.order) === JSON.stringify(phaseCHardening.perm[0].order)) &&
+      phaseCHardening.perm.every((x) => JSON.stringify(x.solved) === JSON.stringify(phaseCHardening.perm[0].solved)) &&
+      phaseCHardening.perm.every((x) => JSON.stringify(x.B) === JSON.stringify(phaseCHardening.perm[0].B)) &&
+      phaseCHardening.perm[0].order.length === 1,
+      JSON.stringify(phaseCHardening.perm));
+
+    check('既有约束失配时拒绝并完整回滚',
+      phaseCHardening.mismatch.errors.length === 1 &&
+      /E_NO_SOLUTION/.test(phaseCHardening.mismatch.errors[0]) &&
+      JSON.stringify(phaseCHardening.mismatch.before) === JSON.stringify(phaseCHardening.mismatch.after),
+      JSON.stringify(phaseCHardening.mismatch));
+
+    check('需要确认时不执行 Phase C（预览与执行同源）',
+      phaseCHardening.blockedState.needConfirm &&
+      (!phaseCHardening.blockedState.phaseC || phaseCHardening.blockedState.phaseC.solved.length === 0) &&
+      /B:fixed/.test(phaseCHardening.blockedState.pts),
+      JSON.stringify(phaseCHardening.blockedState));
+
+    /* ---------- Phase D1：已知角求解 ---------- */
+    const d1 = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const round = (v) => (v == null ? null : Math.round(v * 1e6) / 1e6);
+      const angleOf = (V, A, B) => {
+        const pos = api.getPositions();
+        if (!pos[V] || !pos[A] || !pos[B]) return null;
+        const v1 = { x: pos[A].x - pos[V].x, y: pos[A].y - pos[V].y };
+        const v2 = { x: pos[B].x - pos[V].x, y: pos[B].y - pos[V].y };
+        const c = (v1.x * v2.x + v1.y * v2.y) / (Math.hypot(v1.x, v1.y) * Math.hypot(v2.x, v2.y));
+        return round(Math.acos(Math.max(-1, Math.min(1, c))) * 180 / Math.PI);
+      };
+      const dist = (X, Y) => {
+        const pos = api.getPositions();
+        return pos[X] && pos[Y] ? round(Math.hypot(pos[Y].x - pos[X].x, pos[Y].y - pos[X].y)) : null;
+      };
+      const run = (text, opts) => {
+        api.newProject();
+        const r = api.executeText(text, opts || {});
+        return {
+          errors: r.errors.map((e) => (e.code || '') + '|' + e.error),
+          phaseC: r.phaseC || null,
+          conds: api.state.conditions.map((c) => c.kind),
+          status: api.validation().status,
+          codes: [...new Set([...(api.validation().errors || [])].map((x) => x.code))]
+        };
+      };
+      const arms = run('三角形ABC\nAB=5\nBC=4\n已知角∠ABC=60°');
+      const armsAngle = angleOf('B', 'A', 'C');
+      const armsLens = [dist('A', 'B'), dist('B', 'C')];
+      const vertex = run('三角形ABC\nAB=5\n已知角∠ABC=60°');
+      const vertexAngle = angleOf('B', 'A', 'C');
+      const vertexLen = dist('A', 'B');
+      const frozen = run('三角形ABC\n已知角∠ABC=60°');
+      const frozenAngle = angleOf('B', 'A', 'C');
+      const manual = run('point A 0 0\npoint B 4 0\npoint C 0 3\n已知角∠ABC=60°', { allowRedefine: true });
+      const manualAngle = angleOf('B', 'A', 'C');
+      const contend = run('三角形ABC\nAB=5\nBC=4\n已知角∠ABC=60°\n已知角∠BAC=50°');
+      // 排列：两臂交换写法
+      const perm = [
+        '三角形ABC\nAB=5\nBC=4\n已知角∠ABC=60°',
+        '三角形ABC\n已知角∠CBA=60°\nBC=4\nAB=5'
+      ].map((t) => {
+        api.newProject();
+        const r = api.executeText(t, {});
+        const pos = api.getPositions();
+        return {
+          order: (r.phaseC && r.phaseC.order) || [],
+          solved: ((r.phaseC && r.phaseC.solved) || []).map((x) => x.role + ':' + x.point),
+          C: [round(pos.C && pos.C.x), round(pos.C && pos.C.y)]
+        };
+      });
+      // 撤销/重做
+      api.newProject();
+      api.executeText('三角形ABC\nAB=5\nBC=4\n已知角∠ABC=60°', {});
+      const beforeUndo = round(api.getPositions().C.y);
+      api.undo();
+      const afterUndo = { conds: api.state.conditions.length, hasC: !!api.getPositions().C };
+      api.redo();
+      const afterRedo = { conds: api.state.conditions.length, cY: round(api.getPositions().C.y) };
+      // 仅文档保存/加载
+      const docOnly = { format: 'nl2geometry', version: '2.0.0', document: api.getDocument() };
+      api.newProject();
+      api.loadProjectData(docOnly);
+      const loaded = { conds: api.state.conditions.map((c) => c.kind), angle: angleOf('B', 'A', 'C') };
+      return { arms, armsAngle, armsLens, vertex, vertexAngle, vertexLen, frozen, frozenAngle, manual, manualAngle, contend, perm, beforeUndo, afterUndo, afterRedo, loaded };
+    });
+
+    check('D1 两臂可动：已知角被解出且长度不变',
+      d1.arms.errors.length === 0 && d1.arms.phaseC.solved.length === 1 &&
+      d1.arms.phaseC.solved[0].role === 'target' && Math.abs(d1.armsAngle - 60) < 1e-3 &&
+      Math.abs(d1.armsLens[0] - 5) < 1e-6 && Math.abs(d1.armsLens[1] - 4) < 1e-6 &&
+      d1.arms.codes.length === 0,
+      JSON.stringify({ arms: d1.arms, angle: d1.armsAngle, lens: d1.armsLens }));
+
+    check('D1 顶点候选：仅顶点可动时也能解出',
+      d1.vertex.errors.length === 0 && d1.vertex.phaseC.solved.length === 1 &&
+      d1.vertex.phaseC.solved[0].role === 'vertex' && Math.abs(d1.vertexAngle - 60) < 1e-3 &&
+      Math.abs(d1.vertexLen - 5) < 1e-6,
+      JSON.stringify({ vertex: d1.vertex, angle: d1.vertexAngle, len: d1.vertexLen }));
+
+    check('D1 无可调点时保持几何与条件并报 E_NO_PARAM',
+      d1.frozen.errors.length === 0 && d1.frozen.phaseC.solved.length === 0 &&
+      d1.frozen.phaseC.unsolved.length === 1 && d1.frozen.phaseC.unsolved[0].code === 'E_NO_PARAM' &&
+      d1.frozen.conds.includes('givenAngle') &&
+      d1.frozen.status === 'conflict' && d1.frozen.codes.includes('CONSTRAINT_ANGLE_UNSATISFIED'),
+      JSON.stringify({ frozen: d1.frozen, angle: d1.frozenAngle }));
+
+    check('D1 手动点不被静默移动（E_NEED_AUTH）',
+      d1.manual.errors.length === 0 && d1.manual.phaseC.solved.length === 0 &&
+      d1.manual.phaseC.unsolved.length === 1 && d1.manual.phaseC.unsolved[0].code === 'E_NEED_AUTH' &&
+      Math.abs(d1.manualAngle - 36.869898) < 1e-3,
+      JSON.stringify({ manual: d1.manual, angle: d1.manualAngle }));
+
+    check('D1 参数争用：一解一未解且不整批失败',
+      d1.contend.errors.length === 0 && d1.contend.phaseC.ok === true &&
+      d1.contend.phaseC.solved.length === 1 && d1.contend.phaseC.unsolved.length === 1 &&
+      d1.contend.phaseC.unsolved[0].code === 'E_GREEDY_EXHAUSTED',
+      JSON.stringify(d1.contend));
+
+    check('D1 断言 ID 规范化：两臂交换写法结果一致',
+      JSON.stringify(d1.perm[0].order) === JSON.stringify(d1.perm[1].order) &&
+      JSON.stringify(d1.perm[0].solved) === JSON.stringify(d1.perm[1].solved) &&
+      JSON.stringify(d1.perm[0].C) === JSON.stringify(d1.perm[1].C) &&
+      d1.perm[0].order[0] === 'A:B:AC:60',
+      JSON.stringify(d1.perm));
+
+    check('D1 撤销/重做恢复条件与几何',
+      d1.afterUndo.conds === 0 && !d1.afterUndo.hasC &&
+      d1.afterRedo.conds === 3 && Math.abs(d1.afterRedo.cY - d1.beforeUndo) < 1e-9,
+      JSON.stringify({ before: d1.beforeUndo, undo: d1.afterUndo, redo: d1.afterRedo }));
+
+    check('D1 仅文档保存加载后已知角仍在且仍满足',
+      d1.loaded.conds.includes('givenAngle') && Math.abs(d1.loaded.angle - 60) < 1e-3,
+      JSON.stringify(d1.loaded));
+
+    /* ---------- Phase D1.1：手动点授权与结果区分 ---------- */
+    await page.locator('[data-dock="input"]').click();
+    await page.locator('[data-mode="command"]').click();
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A 0 0\npoint B 4 0\npoint C 0 3', { allowRedefine: true });
+    });
+    await page.locator('#cmdInput').fill('已知角∠ABC=60°');
+    await page.locator('#addBtn').click();
+    await page.waitForTimeout(300);
+    const authBar = await page.evaluate(() => {
+      const el = document.querySelector('.param-confirm');
+      if (!el) return null;
+      const row = el.querySelector('.redefine-row');
+      return {
+        rows: el.querySelectorAll('.redefine-row').length,
+        text: (row ? row.textContent : '').replace(/\s+/g, ' '),
+        buttons: el.querySelectorAll('[data-param-auth]').length
+      };
+    });
+    check('D1.1 手动点授权展示原坐标、新坐标、位移与原因',
+      !!authBar && authBar.rows === 1 && authBar.buttons === 2 &&
+      /目标点/.test(authBar.text) &&
+      /\(\s*0\s*,\s*3\s*\)/.test(authBar.text) &&
+      /\(\s*1\.5\s*,\s*4\.33\s*\)/.test(authBar.text) &&
+      /位移\s*2\.005/.test(authBar.text) &&
+      /∠ABC=60°/.test(authBar.text),
+      JSON.stringify(authBar));
+
+    const cancelBefore = await page.evaluate(() => ({
+      c: window.GeoApp.getPositions().C,
+      hist: window.GeoApp.history().length,
+      conds: window.GeoApp.state.conditions.length
+    }));
+    await page.locator('[data-param-auth="cancel"]').click();
+    await page.waitForTimeout(260);
+    const cancelAfter = await page.evaluate(() => ({
+      c: window.GeoApp.getPositions().C,
+      hist: window.GeoApp.history().length,
+      bars: document.querySelectorAll('.param-confirm').length,
+      toast: (document.getElementById('toast') || {}).textContent || ''
+    }));
+    check('D1.1 取消调整不修改模型',
+      cancelAfter.c.x === cancelBefore.c.x && cancelAfter.c.y === cancelBefore.c.y &&
+      cancelAfter.hist === cancelBefore.hist && cancelAfter.bars === 0,
+      JSON.stringify({ cancelBefore, cancelAfter }));
+
+    await page.locator('#cmdInput').fill('已知角∠ABC=60°');
+    await page.locator('#addBtn').click();
+    await page.waitForTimeout(300);
+    const histBeforeConfirm = await page.evaluate(() => window.GeoApp.history().length);
+    await page.locator('[data-param-auth="confirm"]').click();
+    await page.waitForTimeout(340);
+    const confirmState = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const pos = api.getPositions();
+      const v1 = { x: pos.A.x - pos.B.x, y: pos.A.y - pos.B.y };
+      const v2 = { x: pos.C.x - pos.B.x, y: pos.C.y - pos.B.y };
+      const c = (v1.x * v2.x + v1.y * v2.y) / (Math.hypot(v1.x, v1.y) * Math.hypot(v2.x, v2.y));
+      return {
+        angle: Math.round(Math.acos(Math.max(-1, Math.min(1, c))) * 180 * 1e6 / Math.PI) / 1e6,
+        hist: api.history().length,
+        status: api.validation().status,
+        bars: document.querySelectorAll('.param-confirm').length
+      };
+    });
+    check('D1.1 确认后按同一计划生效且只加一条历史',
+      Math.abs(confirmState.angle - 60) < 1e-6 &&
+      confirmState.hist === histBeforeConfirm + 1 &&
+      confirmState.status === 'valid' && confirmState.bars === 0,
+      JSON.stringify({ histBeforeConfirm, confirmState }));
+
+    await page.evaluate(() => window.GeoApp.undo());
+    await page.waitForTimeout(260);
+    const undoState = await page.evaluate(() => ({ c: window.GeoApp.getPositions().C }));
+    check('D1.1 撤销恢复调整前的坐标',
+      Math.abs(undoState.c.x - 0) < 1e-9 && Math.abs(undoState.c.y - 3) < 1e-9,
+      JSON.stringify(undoState));
+
+    // 计划失效：确认前把 C 改成约束点，确认应被拒绝
+    await page.locator('#cmdInput').fill('已知角∠ABC=60°');
+    await page.locator('#addBtn').click();
+    await page.waitForTimeout(300);
+    await page.evaluate(() => window.GeoApp.executeText('AC=1', { allowRedefine: true }));
+    const staleBefore = await page.evaluate(() => ({
+      type: window.GeoApp.state.points.get('C').type,
+      c: window.GeoApp.getPositions().C
+    }));
+    await page.locator('[data-param-auth="confirm"]').click();
+    await page.waitForTimeout(300);
+    const staleAfter = await page.evaluate(() => ({
+      type: window.GeoApp.state.points.get('C').type,
+      c: window.GeoApp.getPositions().C,
+      toast: (document.getElementById('toast') || {}).textContent || ''
+    }));
+    check('D1.1 计划失效时拒绝执行且不改模型',
+      staleAfter.type === 'dist' &&
+      Math.abs(staleAfter.c.x - staleBefore.c.x) < 1e-9 &&
+      Math.abs(staleAfter.c.y - staleBefore.c.y) < 1e-9 &&
+      /已失效/.test(staleAfter.toast),
+      JSON.stringify({ staleBefore, staleAfter }));
+
+    const d11Data = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const run = (text, opts) => {
+        api.newProject();
+        const r = api.executeText(text, opts || {});
+        return {
+          added: (r.added || []).filter((x) => /已知条件未满足|已满足断言/.test(x)),
+          errors: r.errors.map((e) => (e.code || '') + '|' + e.error),
+          pending: (r.pendingParamAuth || []).map((x) => x.point),
+          unsolved: ((r.phaseC || {}).unsolved || []).map((x) => x.code + ':' + (x.severity || ''))
+        };
+      };
+      return {
+        lenient: run('三角形ABC\n已知角∠ABC=60°'),
+        strict: run('三角形ABC\nAD=3\nBD=4\nCD=5'),
+        multi: run('point A 0 0\npoint B 4 0\npoint C 0 3\n已知角∠ABC=60°\n已知角∠ACB=70°', { allowRedefine: true })
+      };
+    });
+    check('D1.1 严格失败与已知条件未满足在结果中区分',
+      d11Data.lenient.errors.length === 0 &&
+      d11Data.lenient.unsolved.every((x) => /lenient$/.test(x)) &&
+      d11Data.lenient.added.some((t) => /已知条件未满足/.test(t)) &&
+      d11Data.strict.errors.some((t) => /断言未能满足/.test(t)) &&
+      d11Data.strict.unsolved.every((x) => /strict$/.test(x)),
+      JSON.stringify({ lenient: d11Data.lenient, strict: d11Data.strict }));
+
+    check('D1.1 多点授权一次性列出全部待调整点',
+      JSON.stringify(d11Data.multi.pending) === JSON.stringify(['C', 'B']) &&
+      d11Data.multi.unsolved.length === 2 &&
+      d11Data.multi.errors.length === 0,
+      JSON.stringify(d11Data.multi));
+
+    /* ---------- Phase D1.2：确认计划失效保护 ---------- */
+    const planDeps = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A 0 0\npoint B 4 0\npoint C 0 3', { allowRedefine: true });
+      const r = api.executeText('已知角∠ABC=60°', { allowRedefine: true });
+      const rows = r.pendingParamAuth || [];
+      return {
+        count: rows.length,
+        points: rows[0] && rows[0].deps ? rows[0].deps.points : null,
+        hasKey: !!(rows[0] && rows[0].deps && rows[0].deps.key)
+      };
+    });
+    check('D1.2 待确认计划带依赖快照',
+      planDeps.count === 1 && planDeps.hasKey &&
+      JSON.stringify(planDeps.points) === JSON.stringify(['A', 'B', 'C']),
+      JSON.stringify(planDeps));
+
+    const d12setup = async (cmd) => {
+      await page.evaluate(() => {
+        const api = window.GeoApp;
+        api.newProject();
+        api.executeText('point A 0 0\npoint B 4 0\npoint C 0 3', { allowRedefine: true });
+      });
+      await page.locator('#cmdInput').fill(cmd || '已知角∠ABC=60°');
+      await page.locator('#addBtn').click();
+      await page.waitForTimeout(280);
+    };
+    const d12snap = () => page.evaluate(() => ({
+      c: window.GeoApp.getPositions().C,
+      b: window.GeoApp.getPositions().B,
+      toast: (document.getElementById('toast') || {}).textContent || ''
+    }));
+
+    // 1) 相关点坐标变化 → 拒绝
+    await d12setup();
+    await page.evaluate(() => window.GeoApp.executeActions(
+      [{ type: 'movePoint', name: 'B', patch: { x: 2, y: 0.5 } }], { label: '移动B' }));
+    const depCoordBefore = await d12snap();
+    await page.locator('[data-param-auth="confirm"]').click();
+    await page.waitForTimeout(280);
+    const depCoordAfter = await d12snap();
+    check('D1.2 相关点坐标变化时拒绝旧计划',
+      Math.abs(depCoordAfter.c.x - depCoordBefore.c.x) < 1e-9 &&
+      Math.abs(depCoordAfter.c.y - depCoordBefore.c.y) < 1e-9 &&
+      /已失效/.test(depCoordAfter.toast) && /相关输入/.test(depCoordAfter.toast),
+      JSON.stringify({ depCoordBefore, depCoordAfter }));
+
+    // 2) 相关条件变化（坐标不变）→ 拒绝
+    await d12setup();
+    await page.evaluate(() => window.GeoApp.executeText('已知角∠ABC=90°', { allowRedefine: true }));
+    const depCondBefore = await d12snap();
+    await page.locator('[data-param-auth="confirm"]').click();
+    await page.waitForTimeout(280);
+    const depCondAfter = await d12snap();
+    check('D1.2 相关条件变化时拒绝旧计划',
+      Math.abs(depCondAfter.c.x - depCondBefore.c.x) < 1e-9 &&
+      Math.abs(depCondAfter.c.y - depCondBefore.c.y) < 1e-9 &&
+      /已失效/.test(depCondAfter.toast),
+      JSON.stringify({ depCondBefore, depCondAfter }));
+
+    // 3) 无关变化（新增无关点与约束）→ 计划仍有效
+    await d12setup();
+    await page.evaluate(() => window.GeoApp.executeText('point E 9 9\npoint F 9 12\nEF=3', { allowRedefine: true }));
+    const depFreeBefore = await d12snap();
+    await page.locator('[data-param-auth="confirm"]').click();
+    await page.waitForTimeout(300);
+    const depFreeAfter = await d12snap();
+    check('D1.2 无关变化不得让计划失效',
+      Math.abs(depFreeAfter.c.x - 1.5) < 1e-6 && Math.abs(depFreeAfter.c.y - 4.330127) < 1e-5 &&
+      /已按确认调整/.test(depFreeAfter.toast),
+      JSON.stringify({ depFreeBefore, depFreeAfter }));
+
+    // 4) 多点计划：相关点变化 → 整份拒绝
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('point A 0 0\npoint B 4 0\npoint C 0 3', { allowRedefine: true });
+    });
+    await page.locator('#cmdInput').fill('已知角∠ABC=60°\n已知角∠ACB=70°');
+    await page.locator('#addBtn').click();
+    await page.waitForTimeout(320);
+    const multiBefore = await page.evaluate(() => ({
+      points: [...document.querySelectorAll('.param-confirm .redefine-row b')].map((el) => el.textContent)
+    }));
+    const multiBar = await page.evaluate(() => document.querySelectorAll('.param-confirm .redefine-row').length);
+    await page.evaluate(() => window.GeoApp.executeActions(
+      [{ type: 'movePoint', name: 'A', patch: { x: -1, y: -1 } }], { label: '移动A' }));
+    const multiPre = await d12snap();
+    await page.locator('[data-param-auth="confirm"]').click();
+    await page.waitForTimeout(280);
+    const multiAfter = await d12snap();
+    check('D1.2 多点计划任一相关点变化即整份拒绝',
+      JSON.stringify(multiBefore.points) === JSON.stringify(['C', 'B']) &&
+      multiBar === 2 &&
+      Math.abs(multiAfter.c.x - multiPre.c.x) < 1e-9 &&
+      Math.abs(multiAfter.b.x - multiPre.b.x) < 1e-9 &&
+      /已失效/.test(multiAfter.toast),
+      JSON.stringify({ multiBefore, multiBar, multiPre, multiAfter }));
 
     /* ---------- 自动保存恢复 ---------- */
     await page.evaluate(() => {

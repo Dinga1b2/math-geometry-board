@@ -390,11 +390,19 @@
       return act('createPolygon', { points: names, triangle: names.length === 3 });
     }
 
-    if ((m = s.match(/^动点([A-Za-z])在(?:圆|圆形)([A-Za-z])上$/))) {
+    if ((m = s.match(/^动点([A-Za-z])在(?:圆|圆形)([A-Za-z])(?:\(([^)]+)\))?上$/))) {
       const name = m[1].toUpperCase();
       const center = m[2].toUpperCase();
       if (name === center) throw new DslError('动点不能与圆心重名', null);
-      return act('createDynamicPoint', { name, mode: 'onCircle', center });
+      const data = { name, mode: 'onCircle', center };
+      // 可选「(半径)」用于在同心圆里明确指定，避免默认取第一个
+      if (m[3] !== undefined) {
+        const r = parseNumberText(m[3]);
+        if (!r.ok) throw new DslError(`半径 ${m[3]}：${r.error}`, null);
+        if (!(r.value > 0)) throw new DslError('半径必须大于 0', null);
+        data.radius = r.value;
+      }
+      return act('createDynamicPoint', data);
     }
     if ((m = s.match(/^动点([A-Za-z])在直线([A-Za-z])([A-Za-z])上$/))) {
       return dynamicPointAction(m, 'onLine', act);

@@ -253,49 +253,6 @@
         add(sentenceContaining(s, p.re), p.reason, p.blocking);
       }
     }
-
-    if (result.kind === 'generic' && !result.hasError) {
-      const body = stripConclusions(s);
-      const commands = result.commands || [];
-      const eqBody = body.replace(/∠[A-Z]{3}=[^,;]+/g, '');
-      let m;
-      const eqRe = /([A-Z]{2})=([0-9√π./+\-]+)/g;
-      while ((m = eqRe.exec(eqBody))) {
-        const cmd = `${m[1]}=${m[2]}`;
-        if (!commands.includes(cmd)) {
-          add(cmd, '长度条件未被识别或未进入构造计划', true);
-        }
-      }
-      const angRe = /∠([A-Z])([A-Z])([A-Z])=([0-9.]+)°?/g;
-      while ((m = angRe.exec(body))) {
-        const label = `∠${m[1]}${m[2]}${m[3]}=${m[4]}°`;
-        if (!commands.some((c) => c.startsWith(`已知角${label}`))) {
-          add(label, '角度条件未被识别或未进入构造计划', true);
-        }
-      }
-      const shortAngleRe = /∠([A-Z])(?==)/g;
-      while ((m = shortAngleRe.exec(body))) {
-        if (!commands.some((c) => c.includes(`∠${m[1]}`))) {
-          add(`∠${m[1]}`, '角的顶点或边不完整，无法确定角度条件', true);
-        }
-      }
-      if (/⊥/.test(body) && !commands.some((c) => c.startsWith('垂足'))) {
-        add(sentenceContaining(s, /⊥/), '垂直关系未被识别为垂足构造', true);
-      }
-      if (/∥|平行/.test(body) && !commands.some((c) => c.includes('平行'))) {
-        add(sentenceContaining(s, /∥|平行/), '平行关系暂未进入构造计划', true);
-      }
-    }
-
-    const knownClause = /三角形|等腰|直角|等边|圆|弦|半径|中点|垂足|连接|线段|直线|射线|动点|在线段|在直线|在射线|在圆|∠|弧|⊥|∥|平行|垂直|=|长方形|正方形|平行四边形|菱形|梯形|如图/;
-    if (result.kind !== 'inscribed' && result.kind !== 'chord') {
-      for (const sentence of String(s || '').split(';').map((x) => x.trim()).filter(Boolean)) {
-        if (UNSUPPORTED_PATTERNS.some((p) => p.re.test(sentence))) continue;
-        if (knownClause.test(sentence)) continue;
-        const hasMath = /[A-Z]|∠|=|⊥|∥|[0-9]/.test(sentence);
-        add(sentence, hasMath ? '该句未被识别为可执行的几何条件' : '该段文字未参与构造', hasMath);
-      }
-    }
     return items;
   }
 
@@ -303,6 +260,17 @@
     const out = result || {};
     out.recognized = out.recognized || describeResult(out, s);
     out.unresolved = out.unresolved || findUnresolved(out, s);
+    // 分句核对结果（仅通用解析产出）：每条含关系却未生成构造的分句都按阻塞或提示上报，
+    // 不再靠整句关键词白名单放行——否则"第二条件被丢"会完全静默。
+    for (const issue of out.clauseIssues || []) {
+      if (!out.unresolved.some((x) => x.text === issue.text && x.reason === issue.reason)) {
+        out.unresolved.push({
+          text: issue.text,
+          reason: issue.reason,
+          blocking: !!issue.blocking
+        });
+      }
+    }
     out.hasBlocker = !!out.unresolved.some((x) => x.blocking);
     out.warnings = (out.statements || []).filter((x) => x.tone === 'warn').map((x) => x.text);
     return out;
@@ -316,12 +284,17 @@
 
     function normalizeNlText(text) {
       let s = String(text || '')
-        .replace(/\r/g, '')
+        // 换行是用户分行书写条件的自然分隔，先转成分句符，避免被后面的空白折叠吞掉
+        .replace(/\r\n?/g, ';')
+        .replace(/\n/g, ';')
         .replace(/[，,]/g, ',')
         .replace(/[。；;]/g, ';')
         .replace(/：/g, ':')
         .replace(/（/g, '(')
         .replace(/）/g, ')')
+        .replace(/[＝]/g, '=')
+        .replace(/[＋]/g, '+')
+        .replace(/[－—–]/g, '-')
         .replace(/\s+/g, '')
         .replace(/sqrt/gi, '√')
         .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
@@ -456,12 +429,12 @@
     function parseChordNl(s) {
       let center = null;
       let radiusText = null;
-      let m = s.match(/圆([A-Z])的?半径(?:为|=)?([^,;]+)/);
+      let m = s.match(/圆([A-Z])的?半径(?:为|是|=)?([^,;]+)/);
       if (m) {
         center = m[1];
         radiusText = m[2];
       }
-      m = s.match(/以([A-Z])为圆心,?(?:半径(?:为|=)?)?([^,;]+)作圆/);
+      m = s.match(/以([A-Z])为圆心,?(?:半径(?:为|是|=)?)?([^,;]+)作圆/);
       if (m) {
         center = m[1];
         radiusText = m[2];
@@ -531,9 +504,118 @@
       };
     }
 
+    /* ---------------- 分句抽取 ----------------
+     * 旧实现每类关系只做一次 match()，第二个中点/圆/三角形会被静默丢弃；
+     * 这里按分句逐个抽取并用 /g 迭代，同一分句内的多次出现也不会丢。
+     * 声明类（点、图形、圆心）必须先于连接类（线段、等长、定长、角度）产出，
+     * 否则引用点会被当成未定义而在执行期被自动补点。
+     */
+    const CLAUSE_PREAMBLE = /^(?:如图|见图|已知|如图所示|由题意)[^,;]*$/;
+    const CLAUSE_RELATION = /中点|垂足|交点|连接|⊥|∥|平行|垂直|弦|弧|圆心|半径|直径|∠|=|在[^,;]{0,8}上/;
+
+    function extractDeclarations(clause, bodyAll, absorbed) {
+      const out = [];
+      let m;
+      const triRe = /(等腰直角三角形|等边三角形|正三角形|等腰三角形|直角三角形|三角形)([A-Z]{3})/g;
+      while ((m = triRe.exec(clause))) {
+        const names = m[2];
+        const isoPair = `${names[0]}${names[1]}=${names[0]}${names[2]}`;
+        const isIso = bodyAll.includes(isoPair);
+        if (isIso) absorbed.add(isoPair);
+        if (m[1] === '三角形') out.push(isIso ? `等腰三角形${names}` : `三角形${names}`);
+        else out.push(`${triangleCommandLabel(m[1], names, bodyAll)}${names}`);
+      }
+      const quadRe = /(等腰梯形|直角梯形|平行四边形|长方形|矩形|正方形|菱形|梯形)([A-Z]{4})/g;
+      while ((m = quadRe.exec(clause))) {
+        out.push(`${m[1] === '矩形' ? '长方形' : m[1]}${m[2]}`);
+      }
+      const dynFromRe = /动点([A-Z])从点?[A-Z]出发.*?沿(?:边|线段)?([A-Z])([A-Z])/g;
+      while ((m = dynFromRe.exec(clause))) out.push(`动点${m[1]}在线段${m[2]}${m[3]}上`);
+      // “P是AB上一动点 / P是线段AB上一动点 / P是直线AB上一动点”
+      const dynOnRe = /([A-Z])是(?:线段|直线|射线|边)?([A-Z])([A-Z])上(?:的)?一动点/g;
+      while ((m = dynOnRe.exec(clause))) out.push(`动点${m[1]}在线段${m[2]}${m[3]}上`);
+      const circleRe = /圆([A-Z])的?半径(?:为|是|=)?([^,;]+)/g;
+      while ((m = circleRe.exec(clause))) out.push(`圆${m[1]}${m[2]}`);
+      const midRe = /(?:点)?([A-Z])(?:是|为)([A-Z])([A-Z])(?:边(?:上)?)?的?中点/g;
+      while ((m = midRe.exec(clause))) out.push(`中点${m[1]}${m[2]}${m[3]}`);
+      // “点P在线段AB上 / P在直线AB上 / P在射线AB上 / P在BC边上”
+      const onRe = /(?:点)?([A-Z])(?:在|为|是)(线段|直线|射线|边)?([A-Z])([A-Z])(?:边)?上(?:一点)?/g;
+      while ((m = onRe.exec(clause))) {
+        const kind = m[2] === '直线' ? '直线' : m[2] === '射线' ? '射线' : '线段';
+        out.push(`动点${m[1]}在${kind}${m[3]}${m[4]}上`);
+      }
+      // “垂足E A B C” / “垂足为E，从A向BC作垂线”
+      const footRe = /垂足(?:为|是)?([A-Z])(?:从|由)?([A-Z])(?:向|作)?([A-Z])([A-Z])/g;
+      while ((m = footRe.exec(clause))) {
+        out.push(`垂足${m[1]}${m[2]}${m[3]}${m[4]}`);
+        out.push(`线段${m[2]}${m[1]}`);
+      }
+      // “交点P A B C D” / “AB与CD交于点P”
+      const interRe = /交点(?:为|是)?([A-Z])([A-Z])([A-Z])([A-Z])([A-Z])/g;
+      while ((m = interRe.exec(clause))) out.push(`交点${m[1]}${m[2]}${m[3]}${m[4]}${m[5]}`);
+      const crossRe = /([A-Z])([A-Z])与([A-Z])([A-Z])交于(?:点)?([A-Z])/g;
+      while ((m = crossRe.exec(clause))) out.push(`交点${m[5]}${m[1]}${m[2]}${m[3]}${m[4]}`);
+      const perpRe = /([A-Z])([A-Z])⊥([A-Z])([A-Z])于([A-Z])/g;
+      while ((m = perpRe.exec(clause))) {
+        out.push(`垂足${m[5]}${m[1]}${m[3]}${m[4]}`);
+        out.push(`线段${m[1]}${m[2]}`);
+      }
+      const perpFootRe = /([A-Z])([A-Z])⊥([A-Z])([A-Z])[,;]?垂足(?:为)?([A-Z])/g;
+      while ((m = perpFootRe.exec(clause))) {
+        out.push(`垂足${m[5]}${m[1]}${m[3]}${m[4]}`);
+        out.push(`线段${m[1]}${m[2]}`);
+      }
+      return out;
+    }
+
+    function extractConnectives(clause, absorbed) {
+      const out = [];
+      let m;
+      const connRe = /连接([A-Z])([A-Z])/g;
+      while ((m = connRe.exec(clause))) out.push(`线段${m[1]}${m[2]}`);
+      // 先把角度表达式整体剔除，再做等长/定长匹配：
+      // ∠ABC=60° 若不剔除，会被 ([A-Z]{2})=数值 读成边长 BC=60。
+      const body = clause.replace(/∠[A-Z]{3}=[^,;]+/g, ' ');
+      const eqRe = /([A-Z]{2})=([A-Z]{2})/g;
+      while ((m = eqRe.exec(body))) {
+        if (!absorbed.has(m[0])) out.push(`${m[1]}=${m[2]}`);
+      }
+      const lenRe = /([A-Z]{2})=([0-9√π./+\-]+)/g;
+      while ((m = lenRe.exec(body))) {
+        if (!absorbed.has(m[0])) out.push(`${m[1]}=${m[2]}`);
+      }
+      const angRe = /∠([A-Z])([A-Z])([A-Z])=([0-9.]+)°?/g;
+      while ((m = angRe.exec(clause))) out.push(`已知角∠${m[1]}${m[2]}${m[3]}=${m[4]}°`);
+      return out;
+    }
+
+    function classifyEmptyClause(clause) {
+      if (CLAUSE_PREAMBLE.test(clause)) {
+        return { text: clause, reason: '题干引导语，未参与构造', blocking: false };
+      }
+      if (UNSUPPORTED_PATTERNS.some((p) => p.re.test(clause))) return null;
+      if (/∠/.test(clause)) {
+        return { text: clause, reason: '角的顶点或边不完整，无法确定角度条件', blocking: true };
+      }
+      if (/∥|平行/.test(clause)) {
+        return { text: clause, reason: '平行关系暂未进入构造计划', blocking: true };
+      }
+      if (/⊥/.test(clause)) {
+        return { text: clause, reason: '垂直关系未被识别为垂足构造', blocking: true };
+      }
+      if (CLAUSE_RELATION.test(clause)) {
+        return { text: clause, reason: '该句含几何关系，但没有生成任何构造（表述可能不被支持）', blocking: true };
+      }
+      if (/[A-Z]|[0-9]/.test(clause)) {
+        return { text: clause, reason: '该句未被识别为可执行的几何条件', blocking: true };
+      }
+      return { text: clause, reason: '该段文字未参与构造', blocking: false };
+    }
+
     function parseGenericNl(s) {
       const commands = [];
       const statements = [];
+      const clauseIssues = [];
       const add = (cmd) => {
         if (!cmd || commands.includes(cmd)) return;
         commands.push(cmd);
@@ -549,79 +631,69 @@
         statements.push({ tone: 'warn', text: '识别到速度/时间信息；当前只构造动点所在线段，不计算运动时间或面积。' });
       }
 
-      const body = stripConclusions(s);
-      let m;
-      const triM = body.match(/(等腰直角三角形|等边三角形|正三角形|等腰三角形|直角三角形|三角形)([A-Z]{3})/);
-      let isoPair = null;
-      if (triM) {
-        const [v0, v1] = [triM[2][0], triM[2][1]];
-        isoPair = `${v0}${v1}=${v0}${triM[2][2]}`;
-        if (triM[1] === '三角形') {
-          if (body.includes(isoPair)) add(`等腰三角形${triM[2]}`);
-          else add(`三角形${triM[2]}`);
-        } else {
-          add(`${triangleCommandLabel(triM[1], triM[2], body)}${triM[2]}`);
+      const bodyAll = stripConclusions(s);
+      let body = bodyAll;
+
+      // 「以O为圆心,半径3作圆」跨逗号，先整体抽出，避免被分句切断
+      const circleSpanRe = /以([A-Z])为圆心,?(?:半径(?:为|是|=)?)?([^,;]+)作圆/g;
+      let span;
+      while ((span = circleSpanRe.exec(body))) add(`圆${span[1]}${span[2]}`);
+      body = body.replace(circleSpanRe, ' ');
+
+      const clauses = body.split(/[,;]/).map((x) => x.trim()).filter(Boolean);
+      const clauseCommands = clauses.map(() => []);
+      const absorbed = new Set();
+
+      clauses.forEach((clause, i) => {
+        for (const cmd of extractDeclarations(clause, bodyAll, absorbed)) {
+          clauseCommands[i].push(cmd);
+          add(cmd);
         }
-      }
+      });
+      clauses.forEach((clause, i) => {
+        for (const cmd of extractConnectives(clause, absorbed)) {
+          clauseCommands[i].push(cmd);
+          add(cmd);
+        }
+      });
 
-      const quadM = body.match(/(等腰梯形|直角梯形|平行四边形|长方形|矩形|正方形|菱形|梯形)([A-Z]{4})/);
-      if (quadM) {
-        const label = quadM[1] === '矩形' ? '长方形' : quadM[1];
-        add(`${label}${quadM[2]}`);
-      }
-
-      if ((m = body.match(/动点([A-Z])从点?[A-Z]出发.*?沿(?:边|线段)?([A-Z])([A-Z])/))) {
-        add(`动点${m[1]}在线段${m[2]}${m[3]}上`);
-      } else if ((m = body.match(/([A-Z])是([A-Z])([A-Z])上一动点/))) {
-        add(`动点${m[1]}在线段${m[2]}${m[3]}上`);
-      }
-
-      if ((m = body.match(/以([A-Z])为圆心,?(?:半径(?:为|=)?)?([^,;]+)作圆/))) add(`圆${m[1]}${m[2]}`);
-      else if ((m = body.match(/圆([A-Z])的?半径(?:为|=)?([^,;]+)/))) add(`圆${m[1]}${m[2]}`);
-
-      if ((m = body.match(/(?:点)?([A-Z])(?:是|为)([A-Z])([A-Z])(?:边(?:上)?)?的?中点/))) {
-        add(`中点${m[1]}${m[2]}${m[3]}`);
-      } else if ((m = body.match(/(?:点)?([A-Z])(?:在|为|是)([A-Z])([A-Z])(?:边)?上(?:一点)?/))) {
-        add(`动点${m[1]}在线段${m[2]}${m[3]}上`);
-      }
-
-      let footPair = null;
-      if ((m = body.match(/([A-Z])([A-Z])⊥([A-Z])([A-Z])于([A-Z])/))) {
-        const from = m[1];
-        const end = m[2];
-        const foot = m[5];
-        add(`垂足${foot}${from}${m[3]}${m[4]}`);
-        footPair = from + end;
-      } else if ((m = body.match(/([A-Z])([A-Z])⊥([A-Z])([A-Z])[,;]?垂足(?:为)?([A-Z])/))) {
-        const from = m[1];
-        const end = m[2];
-        const foot = m[5];
-        add(`垂足${foot}${from}${m[3]}${m[4]}`);
-        footPair = from + end;
-      }
-      if (footPair) add(`线段${footPair}`);
-
-      if ((m = body.match(/连接([A-Z])([A-Z])/))) add(`线段${m[1]}${m[2]}`);
-      const nonAngleBody = body.replace(/∠[A-Z]{3}=[^,;]+/g, '');
-      const eq = nonAngleBody.match(/([A-Z]{2})=([A-Z]{2})/);
-      if (eq && !(isoPair && eq[0] === isoPair)) add(`${eq[1]}=${eq[2]}`);
-      const lenRe = /([A-Z]{2})=([0-9√π./+\-]+)/g;
-      while ((m = lenRe.exec(nonAngleBody))) {
-        if (!(isoPair && m[0] === isoPair)) add(`${m[1]}=${m[2]}`);
-      }
-      const angRe = /∠([A-Z])([A-Z])([A-Z])=([0-9.]+)°?/g;
-      while ((m = angRe.exec(body))) {
-        add(`已知角∠${m[1]}${m[2]}${m[3]}=${m[4]}°`);
-      }
+      clauses.forEach((clause, i) => {
+        if (clauseCommands[i].length) return;
+        if (absorbed.has(clause)) {
+          statements.push({ tone: 'ok', text: `已并入三角形条件：${clause}` });
+          return;
+        }
+        const issue = classifyEmptyClause(clause);
+        if (issue) clauseIssues.push(issue);
+      });
 
       if (!commands.length) {
         return {
           hasError: true,
           error: '暂未识别这段描述。当前支持弦与垂径、内接 30-60-90，以及三角形、圆、中点、垂足、连线、点在线段上等简单语句。',
-          statements: [...statements, { tone: 'err', text: '未找到可执行的对象或关系。' }]
+          statements: [...statements, { tone: 'err', text: '未找到可执行的对象或关系。' }],
+          clauseIssues
         };
       }
-      return { kind: 'generic', hasError: false, commands, statements };
+      return { kind: 'generic', hasError: false, commands, statements, clauseIssues };
+    }
+
+    /* 检测到「弦」的描述但无法构成弦与垂径：明确报错，不再降级成普通定长线段 */
+    function chordIntentError(s) {
+      const missing = [];
+      if (!/([A-Z])圆?的?半径/.test(s) && !/以([A-Z])为圆心/.test(s)) missing.push('圆的半径');
+      if (!/([A-Z])([A-Z])是圆([A-Z])(?:上)?的?弦/.test(s)) missing.push('弦（形如 AB是圆O的弦）');
+      if (!/⊥/.test(s)) missing.push('垂径关系（形如 OC⊥AB于D）');
+      return {
+        hasError: true,
+        error: '检测到「弦」相关描述，但无法构成弦与垂径构造。' +
+          (missing.length ? `缺少：${missing.join('、')}。` : '当前条件组合暂不支持。') +
+          '当前只支持完整形式：圆O的半径为R；AB是圆O的弦，AB=L；OC是圆O的半径，OC⊥AB于D。',
+        statements: [
+          { tone: 'warn', text: '未把弦降级为普通定长线段，以免画出与题意不符的图形。' },
+          { tone: 'err', text: '弦与垂径条件不完整，已阻止应用。' }
+        ]
+      };
     }
 
     function parse(text) {
@@ -645,6 +717,7 @@
       if (inscribed) return finalize(inscribed, normalized);
       const chord = parseChordNl(normalized);
       if (chord) return finalize(chord, normalized);
+      if (/弦|垂径/.test(normalized)) return finalize(chordIntentError(normalized), normalized);
       return finalize(parseGenericNl(normalized), normalized);
     }
 

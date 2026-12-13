@@ -106,6 +106,71 @@ test('定长与定角引导生成 Action', () => {
   assert(ab.ok && ab.actions[0].type === 'setAngle' && ab.actions[0].value === 60);
 });
 
+test('引导选择：唯一候选自动填入，多候选必须由用户选择', () => {
+  // doc 内有 AB、CD 两条线段 → 中点步骤有多个候选，不得自动取第一个
+  const multi = session('midpoint');
+  assert(multi.values.segment === '', '多候选不应自动选择：' + JSON.stringify(multi.values));
+  const err = GeoGuide.validateStep(GeoGuide.getOperation('midpoint').steps[0], multi.values.segment, multi, doc);
+  assert(err && /请填写/.test(err), err);
+
+  // 只有一个候选时仍自动填入，避免无谓点击
+  const single = session('onLine');
+  assert(single.values.line === 'EF', JSON.stringify(single.values));
+
+  // 特殊三角形有多条类型、线段有多个点，都应留空
+  const shape = session('specialTriangle');
+  assert(shape.values.shape === '', JSON.stringify(shape.values));
+  const seg = session('segment');
+  assert(seg.values.a === '' && seg.values.b === '', JSON.stringify(seg.values));
+
+  // 点名属于"新建名字"，仍自动建议
+  assert(/^[A-Z]$/.test(multi.values.name), JSON.stringify(multi.values.name));
+});
+
+test('交点两条线互斥：候选排除与当前步校验', () => {
+  const op = GeoGuide.getOperation('intersection');
+  const s = session('intersection');
+  GeoGuide.setValue(s, 'line1', 'AB');
+  const second = GeoGuide.stepOptions(op.steps[1], s, doc).map((o) => o.value);
+  assert(!second.includes('AB'), '第二条线不应再出现 AB：' + JSON.stringify(second));
+  const err = GeoGuide.validateStep(op.steps[1], 'AB', s, doc);
+  assert(err && /不能相同/.test(err), err);
+
+  GeoGuide.setValue(s, 'line2', 'AB');
+  assert(s.values.line2 === '', '重复选择应被拒绝：' + JSON.stringify(s.values));
+  assert(s.values.line1 === 'AB', '先前选择应保留：' + JSON.stringify(s.values));
+
+  GeoGuide.setValue(s, 'line2', 'CD');
+  const built = GeoGuide.build(s, doc);
+  assert(built.ok, JSON.stringify(built));
+});
+
+test('同心圆必须明确指定半径', () => {
+  const state = {
+    points: new Map(),
+    shapes: [],
+    conditions: [],
+    marks: { lengths: new Set(), angles: new Set(), lengthExact: new Set() },
+    extraAngles: new Map(),
+    settings: {},
+    view: {},
+    seq: 1,
+    condSeq: 1
+  };
+  state.points.set('O', { name: 'O', type: 'fixed', x: 0, y: 0, color: '#111111' });
+  state.shapes.push({ id: 's1', type: 'circle', center: 'O', r: 3, exactR: '3', color: '#111111' });
+  state.shapes.push({ id: 's2', type: 'circle', center: 'O', r: 4, exactR: '4', color: '#111111' });
+  const concentric = GeoCore.toDocument(state, { name: '同心圆' });
+  const opts = GeoGuide.circlesOf(concentric);
+  assert(opts.length === 2, JSON.stringify(opts));
+  assert(opts.every((o) => /^O\|[34]$/.test(o.value) && /半径/.test(o.label)), JSON.stringify(opts));
+
+  const s = GeoGuide.createSession('onCircle', concentric);
+  assert(s.values.center === '', '同心圆不应自动选择：' + JSON.stringify(s.values));
+  const built = GeoGuide.build(Object.assign({}, s, { values: { name: 'P', center: 'O|4' } }), concentric);
+  assert(built.ok && built.actions[0].radius === 4, JSON.stringify(built));
+});
+
 test('平行、垂直、等长引导生成 Action', () => {
   for (const [opId, kind] of [['parallel', 'parallel'], ['perpendicular', 'perpendicular']]) {
     const s = session(opId);

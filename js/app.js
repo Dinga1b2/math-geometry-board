@@ -1,3 +1,4 @@
+
 (() => {
   'use strict';
 
@@ -60,6 +61,16 @@
   let clearArmed = false;
   let clearTimer = null;
   let validationTimer = null;
+  // 本批次是否已获授权改写已有点（fixed/free）的定义；由 executeActions 按 options.allowRedefine 设置
+  let allowRedefineInBatch = false;
+  // 批次开始时的点快照：判断“批次前已存在 / 批次内新建 / ensure 引用”的唯一依据
+  let batchPointSnapshot = null;
+  const batchCreatedByAction = new Set();
+  const batchEnsured = new Set();
+  let batchRedefinePlans = [];
+  let batchGivenAngleIds = [];
+  // 需要用户确认才能改写的错误前缀，供执行层识别
+  const REDEFINE_PREFIX = '需要确认：';
   let validationState = {
     status: 'pending',
     results: [],
@@ -215,11 +226,21 @@
   }
 
   function circleOptionsHtml(selected) {
-    const centers = [...new Set(state.shapes.filter((s) => s.type === 'circle').map((s) => s.center))];
-    if (!centers.length) return '<option value="">请先画圆</option>';
-    return centers.map((n) =>
-      `<option value="${n}"${n === selected ? ' selected' : ''}>圆 ${n}</option>`
-    ).join('');
+    const circles = state.shapes.filter((s) => s.type === 'circle');
+    if (!circles.length) return '<option value="">请先画圆</option>';
+    const counts = new Map();
+    circles.forEach((c) => counts.set(c.center, (counts.get(c.center) || 0) + 1));
+    // 存在同心圆时不预选，避免用户没留意就绑到其中一个
+    const head = circles.some((c) => (counts.get(c.center) || 0) > 1)
+      ? '<option value="">请选择圆</option>'
+      : '';
+    return head + circles.map((c) => {
+      // 同心圆不唯一时取值带半径，要求用户明确指定
+      const ambiguous = (counts.get(c.center) || 0) > 1;
+      const value = ambiguous ? `${c.center}|${fmt(c.r)}` : c.center;
+      const label = ambiguous ? `圆 ${c.center}（半径 ${fmt(c.r)}）` : `圆 ${c.center}`;
+      return `<option value="${value}"${value === selected ? ' selected' : ''}>${label}</option>`;
+    }).join('');
   }
 
   function quickRow(label, inner) {
@@ -397,9 +418,15 @@
       if (name && !/^[A-Z]$/.test(name)) return { error: '点名请用一个字母 A–Z' };
       name = name || nextPointName();
       if (!name) return { error: '点名已用完' };
-      const center = quickValue('qf-central').toUpperCase();
-      if (!center) return { error: '请先在表单中画一个圆' };
-      return { cmd: `动点${name}在圆${center}上` };
+      const raw = quickValue('qf-central').toUpperCase();
+      if (!raw) {
+        const hasCircle = state.shapes.some((s) => s.type === 'circle');
+        return { error: hasCircle ? '请选择要使用的圆（存在同心圆时需指定半径）' : '请先在表单中画一个圆' };
+      }
+      const parts = raw.split('|');
+      const center = parts[0];
+      const radius = parts[1];
+      return { cmd: radius ? `动点${name}在圆${center}(${radius})上` : `动点${name}在圆${center}上` };
     }
     if (type === 'lengthCond') {
       const p = quickPointValues(['qf-a', 'qf-b']);
@@ -438,19 +465,21 @@
     els.quickMsg.innerHTML = html;
   }
 
-  function handleQuickAdd() {
-    const built = buildQuickCommand();
+  function handleQuickAdd(allowRedefine, pendingCmd) {
+    const built = typeof pendingCmd === 'string' ? { cmd: pendingCmd } : buildQuickCommand();
     if (built.error) {
       showQuickMessages([], [{ line: '快速添加', error: built.error }]);
       return;
     }
-    const res = executeText(built.cmd, { label: '快速添加' });
+    const res = executeText(built.cmd, { label: '快速添加', allowRedefine: allowRedefine === true });
     if (!res.errors.length) {
       renderQuickForm();
       showQuickMessages(res.added, []);
       toast('已按表单添加');
     } else {
       showQuickMessages(res.added, res.errors);
+      offerRedefine(res, els.quickMsg, () => handleQuickAdd(true, built.cmd));
+      offerParamAuth(res, els.quickMsg);
       refresh();
     }
   }
@@ -713,26 +742,28 @@
     renderNlPreview(nlPlan);
   }
 
-  function handleNlApply() {
-    if (!nlPlan || nlPlan.hasError || nlPlan.hasBlocker) return;
+  function handleNlApply(allowRedefine, plan) {
+    const target = plan || nlPlan;
+    if (!target || target.hasError || target.hasBlocker) return;
+    const authorized = allowRedefine === true;
     const clearFirst = !!els.nlClear.checked;
     const validationDoc = clearFirst ? emptyNlDoc() : getDocument();
     const converted = window.GeoNLActions
-      ? window.GeoNLActions.toActions(nlPlan, {
+      ? window.GeoNLActions.toActions(target, {
         doc: validationDoc,
         compileCommands: window.GeoDSL
           ? (commands) => window.GeoDSL.compileCommands(commands, validationDoc)
           : undefined
       })
-      : { actions: nlPlan.actions || [], errors: [] };
+      : { actions: target.actions || [], errors: [] };
     const validation = window.GeoNLActions
-      ? window.GeoNLActions.validate(nlPlan, converted.actions, validationDoc, { parseNumber: checkExactNumber })
+      ? window.GeoNLActions.validate(target, converted.actions, validationDoc, { parseNumber: checkExactNumber })
       : { errors: [], warnings: [] };
     const checkErrors = dedupeNlErrors([].concat(converted.errors, validation.errors));
     if (checkErrors.length) {
-      nlPlan.actions = converted.actions;
-      nlPlan.validationErrors = checkErrors;
-      renderNlPreview(nlPlan);
+      target.actions = converted.actions;
+      target.validationErrors = checkErrors;
+      renderNlPreview(target);
       const status = document.getElementById('nlStatus');
       if (status) {
         status.className = 'nl-statement err';
@@ -754,11 +785,11 @@
 
     let label = '自然语言构造';
     let successText = `已应用 ${actions.length} 条构造。`;
-    if (nlPlan.kind === 'inscribed') {
-      const d = nlPlan.params && nlPlan.params[0] ? nlPlan.params[0].value : 0;
+    if (target.kind === 'inscribed') {
+      const d = target.params && target.params[0] ? target.params[0].value : 0;
       label = '自然语言构造：内接 30-60-90';
       successText = `已应用：内接 30-60-90，当前 AD=${fmt(d, 3)}。拖动滑块可实时改变图形。`;
-    } else if (nlPlan.kind === 'chord') {
+    } else if (target.kind === 'chord') {
       label = '自然语言构造：弦与垂径';
       successText = '已应用：弦与垂径构造。';
     }
@@ -769,6 +800,7 @@
       label,
       recordHistory: false,
       atomic: true,
+      allowRedefine: authorized,
       beforeSnapshot: nlBefore
     });
 
@@ -776,19 +808,21 @@
       if (!res.rolledBack && nlBefore && window.GeoCore) window.GeoCore.restoreState(state, nlBefore);
       const status = document.getElementById('nlStatus');
       if (status) {
-        status.className = 'nl-statement err';
+        status.className = 'nl-statement ' + (res.needConfirm ? 'warn' : 'err');
         status.textContent = res.errors.map((e) => `${e.line}：${e.error}`).join('；') +
-          '；已整批回滚，画布未改变。';
+          (res.needConfirm ? '；需要确认后才能改写已有点。' : '；已整批回滚，画布未改变。');
       }
-      toast('自然语言构造失败，已整批回滚');
+      offerRedefine(res, status, () => handleNlApply(true, target));
+      offerParamAuth(res, status);
+      toast(res.needConfirm ? '改写已有点需要确认' : '自然语言构造失败，已整批回滚');
       return;
     }
 
-    if (nlPlan.kind !== 'inscribed') state.nlActive = null;
+    if (target.kind !== 'inscribed') state.nlActive = null;
     pushHistory(label, takeSnapshot());
     refresh();
     fitView(false);
-    const leftovers = (nlPlan.unresolved || []).filter((x) => !x.blocking);
+    const leftovers = (target.unresolved || []).filter((x) => !x.blocking);
     if (leftovers.length) {
       successText += ` 未处理：${leftovers.map((x) => x.reason).join('；')}。`;
     }
@@ -1278,11 +1312,56 @@
       type: 'fixed',
       x: pos.x,
       y: pos.y,
+      manual: false,
       color: DEFAULT_COLOR
     };
     state.points.set(name, np);
+    // 记录“本批次内由 ensure 补出的点”，但不覆盖快照里已有历史点的判定
+    if (batchPointSnapshot) batchEnsured.add(name);
     if (created) created.push(name);
     return np;
+  }
+
+  /* 点来源：批次快照优先，确保 ensure 不会把历史点误判成本批次新建 */
+  function markBatchCreated(name) {
+    if (batchPointSnapshot) batchCreatedByAction.add(name);
+  }
+
+  function pointSourceOf(name) {
+    const before = batchPointSnapshot ? batchPointSnapshot.get(name) : null;
+    if (before) {
+      return {
+        origin: 'history',
+        priorType: before.type,
+        priorManual: before.manual
+      };
+    }
+    if (batchCreatedByAction.has(name)) return { origin: 'batch-created', priorType: null, priorManual: false };
+    if (batchEnsured.has(name)) return { origin: 'ensure-referenced', priorType: null, priorManual: false };
+    return { origin: 'batch-created', priorType: null, priorManual: false };
+  }
+
+  function beginBatchSourceTracking() {
+    const snapshot = new Map();
+    for (const [name, p] of state.points) {
+      snapshot.set(name, {
+        type: p.type,
+        manual: p.manual === true
+      });
+    }
+    batchPointSnapshot = snapshot;
+    batchCreatedByAction.clear();
+    batchEnsured.clear();
+    batchRedefinePlans = [];
+    batchGivenAngleIds = [];
+  }
+
+  function endBatchSourceTracking() {
+    batchPointSnapshot = null;
+    batchCreatedByAction.clear();
+    batchEnsured.clear();
+    batchRedefinePlans = [];
+    batchGivenAngleIds = [];
   }
 
   function createdNote(created) {
@@ -1290,9 +1369,8 @@
     return `（自动创建点 ${[...new Set(created)].join('、')}）`;
   }
 
-  function findCircleByCenter(center) {
-    const list = state.shapes.filter((s) => s.type === 'circle' && s.center === center);
-    return list.length ? list[0] : null;
+  function circlesAtCenter(center) {
+    return state.shapes.filter((s) => s.type === 'circle' && s.center === center);
   }
 
   function initialCircleTheta(circle) {
@@ -1351,7 +1429,20 @@
     if (extraNames) extraNames.forEach((n) => planned.add(n));
     const p = state.points.get(name);
     if (p) {
-      if (!['fixed', 'free'].includes(p.type) && !allowed.includes(p.type) && !samePointDef(p, def)) {
+      const src = pointSourceOf(name);
+      const same = samePointDef(p, def);
+      // 判定依据是“批次开始时的来源”：本批次内已被别的条件改过的点，仍按历史来源处理
+      const manual = src.origin === 'history' ? !!src.priorManual : p.manual === true;
+      const historyFixed = src.origin === 'history' && (src.priorType === 'fixed' || src.priorType === 'free');
+      const protectedPoint = manual || historyFixed;
+      if (protectedPoint && !same && !allowRedefineInBatch) {
+        batchRedefinePlans.push({ point: name, def, kind: manual ? 'manual' : 'history-upgrade', priorType: src.priorType || p.type });
+        const label = manual
+          ? `手动放置的${p.type === 'free' ? '自由动点' : '定点'}`
+          : '批次前已有的定点（历史模型）';
+        return REDEFINE_PREFIX + `点 ${name} 是${label}，改为约束点会移动它并覆盖当前坐标。`;
+      }
+      if (!protectedPoint && !['fixed', 'free'].includes(p.type) && !allowed.includes(p.type) && !same) {
         return `点 ${name} 已由${POINT_TYPE[p.type] || '其他关系'}确定，不能再添加冲突条件`;
       }
     }
@@ -1374,6 +1465,8 @@
       if (k !== 'name' && k !== 'color') delete p[k];
     }
     Object.assign(p, def, { name, color });
+    // 来源随定义变化：被约束接管 → 自动点；释放成自由动点 → 交回用户
+    p.manual = def.type === 'free';
     return p;
   }
 
@@ -1385,6 +1478,7 @@
       type: 'free',
       x: pos.x,
       y: pos.y,
+      manual: false,
       color: DEFAULT_COLOR
     };
     state.points.set(name, np);
@@ -1660,394 +1754,6 @@
     return { s, color };
   }
 
-  function applyText(text) {
-    const res = executeText(text, { label: '旧式批量命令' });
-    return { added: res.added, errors: res.errors };
-  }
-
-  // 【已停用】旧式单命令解析器：普通构造入口不再调用它（DSL/自然语言/画布均走标准 Action）。
-  // 旧项目迁移统一在 importLegacyProject 中由 GeoDSL.compileLegacyCommands 转换为标准 Action，
-  // 本函数仅作为旧解析实现保留，不再接入任何执行路径。
-  function applyCommand(raw) {
-    const norm = normalizeCommand(raw);
-    const s = norm.s;
-    const color = norm.color;
-    if (!s) return { error: '请输入图形关键字' };
-
-    let m;
-
-    /* 垂足：垂足 E D A B（从 D 向 AB 作垂线，垂足 E） */
-    if ((m = s.match(/^垂足([A-Z])([A-Z])([A-Z])([A-Z])$/))) {
-      return addPerpendicularFoot(m[1], m[2], m[3], m[4]);
-    }
-
-    /* 自然语言给定角：只显示角度，不改动点类型 */
-    if ((m = s.match(/^已知角∠([A-Z])([A-Z])([A-Z])=([0-9.]+)°?$/))) {
-      const a = m[1];
-      const v = m[2];
-      const b = m[3];
-      ensurePoint(a);
-      ensurePoint(v);
-      ensurePoint(b);
-      addConditionRecord({
-        kind: 'givenAngle', v, a, b, value: Number(m[4]),
-        label: `∠${a}${v}${b}=${m[4]}°`, points: []
-      });
-      return { message: `已知角：∠${a}${v}${b}=${m[4]}°` };
-    }
-
-    /* 垂径：垂径 3, 2√5（半径, 弦长） */
-    if (s.startsWith('垂径')) {
-      let body = s.slice(2);
-      if (body.startsWith('(') && body.endsWith(')')) body = body.slice(1, -1);
-      if (!body) return { error: '请写成 垂径 半径, 弦长，例如 垂径 3, 2√5' };
-      const comma = body.indexOf(',');
-      if (comma <= 0 || comma >= body.length - 1) {
-        return { error: '请写成 垂径 半径, 弦长，例如 垂径 3, 2√5' };
-      }
-      return addChordPerpendicular(body.slice(0, comma), body.slice(comma + 1));
-    }
-
-    /* 等长线段：AB=CD（放在定长之前，避免歧义） */
-    if ((m = s.match(/^(?:线段)?([A-Za-z])([A-Za-z])=([A-Za-z])([A-Za-z])$/))) {
-      return addEqualSegCondition(
-        m[1].toUpperCase(), m[2].toUpperCase(),
-        m[3].toUpperCase(), m[4].toUpperCase()
-      );
-    }
-
-    /* 定长：AB=5、AB=√5、AB=2√3/2 等 */
-    if ((m = s.match(/^(?:线段)?([A-Za-z])([A-Za-z])=(.+)$/i))) {
-      const rhs = m[3].replace(/(?:cm|厘米)$/i, '');
-      const parsed = checkExactNumber(rhs);
-      if (!parsed.ok) {
-        return { error: `长度 ${rhs}：${parsed.error}` };
-      }
-      if (!(parsed.value > 0)) return { error: '线段长度要大于 0' };
-      return addLengthCondition(m[1].toUpperCase(), m[2].toUpperCase(), parsed.value, parsed.exact);
-    }
-
-    /* 定角：∠BAC=60° */
-    if ((m = s.match(/^(?:∠|角|角度)([A-Za-z])([A-Za-z])([A-Za-z])=([+]?\d+(?:\.\d+)?)(?:°|度)?$/))) {
-      return addAngleCondition(
-        m[1].toUpperCase(), m[2].toUpperCase(), m[3].toUpperCase(), parseFloat(m[4])
-      );
-    }
-
-    /* 等弧：弧AB=弧CD */
-    if ((m = s.match(/^弧([A-Za-z])([A-Za-z])=弧([A-Za-z])([A-Za-z])$/))) {
-      return addEqualArcCondition(
-        m[1].toUpperCase(), m[2].toUpperCase(),
-        m[3].toUpperCase(), m[4].toUpperCase()
-      );
-    }
-
-    /* 特殊图形 */
-    if ((m = s.match(/^(?:直角三角形|Rt△)([A-Za-z]{3})$/i))) {
-      return addSpecialShape('rightTriangle', m[1].toUpperCase().split(''), color);
-    }
-    if ((m = s.match(/^(?:等腰直角三角形)([A-Za-z]{3})$/))) {
-      return addSpecialShape('isoscelesRightTriangle', m[1].toUpperCase().split(''), color);
-    }
-    if ((m = s.match(/^等腰三角形([A-Za-z]{3})$/))) {
-      return addSpecialShape('isoscelesTriangle', m[1].toUpperCase().split(''), color);
-    }
-    if ((m = s.match(/^(?:等边三角形|正三角形)([A-Za-z]{3})$/))) {
-      return addSpecialShape('equilateralTriangle', m[1].toUpperCase().split(''), color);
-    }
-    if ((m = s.match(/^(?:长方形|矩形)([A-Za-z]{4})$/))) {
-      return addSpecialShape('rectangle', m[1].toUpperCase().split(''), color);
-    }
-    if ((m = s.match(/^正方形([A-Za-z]{4})$/))) {
-      return addSpecialShape('square', m[1].toUpperCase().split(''), color);
-    }
-    if ((m = s.match(/^平行四边形([A-Za-z]{4})$/))) {
-      return addSpecialShape('parallelogram', m[1].toUpperCase().split(''), color);
-    }
-    if ((m = s.match(/^菱形([A-Za-z]{4})$/))) {
-      return addSpecialShape('rhombus', m[1].toUpperCase().split(''), color);
-    }
-    if ((m = s.match(/^直角梯形([A-Za-z]{4})$/))) {
-      return addSpecialShape('rightTrapezoid', m[1].toUpperCase().split(''), color);
-    }
-    if ((m = s.match(/^等腰梯形([A-Za-z]{4})$/))) {
-      return addSpecialShape('isoscelesTrapezoid', m[1].toUpperCase().split(''), color);
-    }
-    if ((m = s.match(/^梯形([A-Za-z]{4})$/))) {
-      return addSpecialShape('trapezoid', m[1].toUpperCase().split(''), color);
-    }
-
-    /* 动点：在线段上 */
-    if ((m = s.match(/^动点([A-Za-z])在(?:线段)?([A-Za-z])([A-Za-z])上$/))) {
-      const name = m[1].toUpperCase();
-      const a = m[2].toUpperCase();
-      const b = m[3].toUpperCase();
-      if (name === a || name === b) return { error: '动点不能与端点重名' };
-      if (state.points.has(name)) return { error: `点 ${name} 已存在` };
-      const created = [];
-      ensurePoint(a, created);
-      ensurePoint(b, created);
-      state.points.set(name, {
-        name, type: 'onSeg', a, b, t: initialSegmentT(a, b), color: color || DEFAULT_COLOR
-      });
-      return { message: `动点 ${name} 在线段 ${a}${b} 上滑动${createdNote(created)}` };
-    }
-
-    /* 动点：在直线上 */
-    if ((m = s.match(/^动点([A-Za-z])在(?:直线|line)([A-Za-z])([A-Za-z])上$/i))) {
-      const name = m[1].toUpperCase();
-      const a = m[2].toUpperCase();
-      const b = m[3].toUpperCase();
-      if (name === a || name === b) return { error: '动点不能与端点重名' };
-      if (state.points.has(name)) return { error: `点 ${name} 已存在` };
-      const created = [];
-      ensurePoint(a, created);
-      ensurePoint(b, created);
-      state.points.set(name, {
-        name, type: 'onLine', a, b, t: initialSegmentT(a, b), color: color || DEFAULT_COLOR
-      });
-      return { message: `动点 ${name} 在直线 ${a}${b} 上滑动${createdNote(created)}` };
-    }
-
-    /* 动点：在射线上 */
-    if ((m = s.match(/^动点([A-Za-z])在射线([A-Za-z])([A-Za-z])上$/))) {
-      const name = m[1].toUpperCase();
-      const a = m[2].toUpperCase();
-      const b = m[3].toUpperCase();
-      if (name === a || name === b) return { error: '动点不能与端点重名' };
-      if (state.points.has(name)) return { error: `点 ${name} 已存在` };
-      const created = [];
-      ensurePoint(a, created);
-      ensurePoint(b, created);
-      state.points.set(name, {
-        name, type: 'onRay', a, b, t: initialSegmentT(a, b), color: color || DEFAULT_COLOR
-      });
-      return { message: `动点 ${name} 在射线 ${a}${b} 上滑动${createdNote(created)}` };
-    }
-
-    /* 动点：在圆上 */
-    if ((m = s.match(/^动点([A-Za-z])在(?:圆|圆形)([A-Za-z])上$/))) {
-      const name = m[1].toUpperCase();
-      const center = m[2].toUpperCase();
-      if (state.points.has(name)) return { error: `点 ${name} 已存在` };
-      if (name === center) return { error: '动点不能与圆心重名' };
-      const circle = findCircleByCenter(center);
-      if (!circle) return { error: `圆 ${center} 不存在，请先输入「圆 ${center} 3」` };
-      state.points.set(name, {
-        name, type: 'onCircle', center, radius: circle.r, theta: initialCircleTheta(circle),
-        color: color || DEFAULT_COLOR
-      });
-      return { message: `动点 ${name} 在圆 ${center} 上滑动` };
-    }
-
-    /* 动点：自由拖动 */
-    if ((m = s.match(/^动点([A-Za-z])(?:自由)?(?:\(([^,]+),([^,]+)\))?$/))) {
-      const name = m[1].toUpperCase();
-      if (state.points.has(name)) return { error: `点 ${name} 已存在` };
-      let x;
-      let y;
-      let exactX;
-      let exactY;
-      if (m[2] !== undefined) {
-        const cx = checkExactNumber(m[2]);
-        if (!cx.ok) return { error: `横坐标 ${m[2]}：${cx.error}` };
-        const cy = checkExactNumber(m[3]);
-        if (!cy.ok) return { error: `纵坐标 ${m[3]}：${cy.error}` };
-        x = cx.value;
-        y = cy.value;
-        exactX = cx.exact;
-        exactY = cy.exact;
-      } else {
-        const slot = autoSlot();
-        x = slot.x;
-        y = slot.y;
-      }
-      const np = {
-        name, type: 'free', x, y, color: color || DEFAULT_COLOR
-      };
-      if (m[2] !== undefined) {
-        np.exactX = exactX;
-        np.exactY = exactY;
-      }
-      state.points.set(name, np);
-      return { message: `自由动点 ${name}(${exactX || fmt(x)}, ${exactY || fmt(y)})，可拖动` };
-    }
-
-    /* 中点 */
-    if ((m = s.match(/^中点([A-Za-z])([A-Za-z])([A-Za-z])$/))) {
-      const name = m[1].toUpperCase();
-      const a = m[2].toUpperCase();
-      const b = m[3].toUpperCase();
-      if (name === a || name === b) return { error: '中点不能与端点重名' };
-      if (state.points.has(name)) return { error: `点 ${name} 已存在` };
-      if (a === b) return { error: '中点需要两个不同的点' };
-      const created = [];
-      ensurePoint(a, created);
-      ensurePoint(b, created);
-      state.points.set(name, { name, type: 'mid', a, b, color: color || DEFAULT_COLOR });
-      return { message: `中点 ${name}（${a}${b} 的中点）${createdNote(created)}` };
-    }
-
-    /* 交点 */
-    if ((m = s.match(/^交点([A-Za-z])([A-Za-z])([A-Za-z])([A-Za-z])([A-Za-z])$/))) {
-      const name = m[1].toUpperCase();
-      const a = m[2].toUpperCase();
-      const b = m[3].toUpperCase();
-      const c = m[4].toUpperCase();
-      const d = m[5].toUpperCase();
-      if (state.points.has(name)) return { error: `点 ${name} 已存在` };
-      if ([a, b, c, d, name].some((n, i, arr) => arr.indexOf(n) !== i)) {
-        return { error: '交点名称不能与已知点重复' };
-      }
-      const created = [];
-      ensurePoint(a, created);
-      ensurePoint(b, created);
-      ensurePoint(c, created);
-      ensurePoint(d, created);
-      const pos = computePositions();
-      const A = pos.get(a);
-      const B = pos.get(b);
-      const C = pos.get(c);
-      const D = pos.get(d);
-      if (!A || !B || !C || !D) return { error: '交点依赖的点暂时无法确定' };
-      if (!lineIntersection(A, B, C, D)) return { error: '两条直线平行或重合，没有交点' };
-      state.points.set(name, { name, type: 'inter', a, b, c, d, color: color || DEFAULT_COLOR });
-      return { message: `交点 ${name}（直线 ${a}${b} 与 ${c}${d}）${createdNote(created)}` };
-    }
-
-    /* 角 */
-    if ((m = s.match(/^(?:角|角度)([A-Za-z])([A-Za-z])([A-Za-z])$/))) {
-      const a = m[1].toUpperCase();
-      const v = m[2].toUpperCase();
-      const b = m[3].toUpperCase();
-      if (a === v || b === v || a === b) return { error: '角需要三个不同的点' };
-      const created = [];
-      ensurePoint(a, created);
-      ensurePoint(v, created);
-      ensurePoint(b, created);
-      const pos = computePositions();
-      const V = pos.get(v);
-      const A = pos.get(a);
-      const B = pos.get(b);
-      if (!V || !A || !B) return { error: '角依赖的点暂时无法确定' };
-      const deg = angleDeg(V, A, B);
-      if (deg < 0.1) return { error: '三点重合，无法确定角' };
-      const key = angleKey(v, a, b);
-      state.extraAngles.set(key, { v, a, b });
-      state.marks.angles.add(key);
-      return { message: `显示 ∠${a}${v}${b} = ${fmt(deg, 1)}°${createdNote(created)}` };
-    }
-
-    /* 圆 */
-    if ((m = s.match(/^(?:圆|圆形)([A-Za-z])(?:半径|r)?=?(.+)$/i))) {
-      const center = m[1].toUpperCase();
-      const parsed = checkExactNumber(m[2]);
-      if (!parsed.ok) {
-        return { error: `半径 ${m[2]}：${parsed.error}` };
-      }
-      if (!(parsed.value > 0)) return { error: '圆的半径要大于 0' };
-      const r = parsed.value;
-      if (state.shapes.some((x) => x.type === 'circle' && x.center === center && Math.abs(x.r - r) < GEOM_EPS)) {
-        return { error: `圆 ${center}（半径 ${parsed.exact}）已存在` };
-      }
-      const created = [];
-      ensurePoint(center, created, true);
-      state.shapes.push({
-        id: nextId(), type: 'circle', center, r, exactR: parsed.exact, color: color || DEFAULT_COLOR
-      });
-      return { message: `圆 ${center}（半径 ${parsed.exact}）${createdNote(created)}` };
-    }
-
-    /* 射线 */
-    if ((m = s.match(/^射线([A-Za-z])([A-Za-z])$/))) {
-      return createTwoPointShape('ray', m[1], m[2], color);
-    }
-
-    /* 直线 */
-    if ((m = s.match(/^(?:直线|line)([A-Za-z])([A-Za-z])$/i))) {
-      return createTwoPointShape('line', m[1], m[2], color);
-    }
-
-    /* 线段 */
-    if ((m = s.match(/^(?:线段|连接|定线|线)([A-Za-z])([A-Za-z])$/))) {
-      return createTwoPointShape('segment', m[1], m[2], color);
-    }
-
-    /* 多边形 */
-    if ((m = s.match(/^(三角形|四边形|多边形)([A-Za-z]{3,})$/))) {
-      const kind = m[1];
-      const names = m[2].toUpperCase().split('');
-      if (kind === '三角形' && names.length !== 3) return { error: '三角形需要 3 个点' };
-      if (kind === '四边形' && names.length !== 4) return { error: '四边形需要 4 个点' };
-      if (names.length < 3) return { error: '多边形至少需要 3 个点' };
-      if (new Set(names).size !== names.length) return { error: '多边形的顶点不能重名' };
-      const created = [];
-      for (const n of names) ensurePoint(n, created);
-      const sig = names.slice().sort().join('');
-      if (state.shapes.some((x) =>
-        x.type === 'polygon' && x.pts.slice().sort().join('') === sig
-      )) {
-        return { error: `${polygonKind(names.length)} ${names.join('')} 已存在` };
-      }
-      state.shapes.push({
-        id: nextId(), type: 'polygon', pts: names, color: color || DEFAULT_COLOR
-      });
-      return { message: `${polygonKind(names.length)} ${names.join('')}${createdNote(created)}` };
-    }
-
-    /* 定点 / 点 */
-    if ((m = s.match(/^(?:定点|点)?([A-Za-z])(?:\(([^,]+),([^,]+)\))?$/))) {
-      const name = m[1].toUpperCase();
-      const hasCoords = m[2] !== undefined;
-      let px = null;
-      let py = null;
-      if (hasCoords) {
-        const cx = checkExactNumber(m[2]);
-        if (!cx.ok) return { error: `横坐标 ${m[2]}：${cx.error}` };
-        const cy = checkExactNumber(m[3]);
-        if (!cy.ok) return { error: `纵坐标 ${m[3]}：${cy.error}` };
-        px = cx;
-        py = cy;
-      }
-      const existing = state.points.get(name);
-      if (existing) {
-        if (hasCoords) {
-          if (existing.type === 'fixed' || existing.type === 'free') {
-            existing.x = px.value;
-            existing.y = py.value;
-            existing.exactX = px.exact;
-            existing.exactY = py.exact;
-            if (color) existing.color = color;
-            return { message: `已更新点 ${name}(${px.exact}, ${py.exact})` };
-          }
-          return { error: `点 ${name} 是${POINT_TYPE[existing.type]}，不能直接设定坐标` };
-        }
-        return { error: `点 ${name} 已存在` };
-      }
-      let x;
-      let y;
-      if (hasCoords) {
-        x = px.value;
-        y = py.value;
-      } else {
-        const slot = autoSlot();
-        x = slot.x;
-        y = slot.y;
-      }
-      const np = {
-        name, type: 'fixed', x, y, color: color || DEFAULT_COLOR
-      };
-      if (hasCoords) {
-        np.exactX = px.exact;
-        np.exactY = py.exact;
-      }
-      state.points.set(name, np);
-      return { message: `点 ${name}(${hasCoords ? px.exact : fmt(x)}, ${hasCoords ? py.exact : fmt(y)})` };
-    }
-
-    return { error: '无法识别的写法，请展开「关键字写法」查看示例' };
-  }
-
   function createTwoPointShape(type, rawA, rawB, color) {
     const a = rawA.toUpperCase();
     const b = rawB.toUpperCase();
@@ -2083,7 +1789,19 @@
   function addLengthCondition(a, b, value, exactText) {
     if (!(value > 0) || !Number.isFinite(value)) return { error: '线段长度要大于 0' };
     if (a === b) return { error: '线段需要两个不同的点' };
-    const existing = state.conditions.find((c) => c.kind === 'length' && c.a === a && c.b === b);
+    // 同一线段（字母顺序无关）已有定长时不得静默覆盖：值相同视为重复，值不同按冲突报错
+    const existing = state.conditions.find((c) => c.kind === 'length' &&
+      ((c.a === a && c.b === b) || (c.a === b && c.b === a)));
+    if (existing) {
+      const oldText = existing.exact || fmt(existing.value);
+      if (Math.abs(existing.value - value) <= GEOM_EPS) {
+        return { message: `线段 ${a}${b} 已有长度条件 ${oldText}，未重复添加` };
+      }
+      return {
+        error: `线段 ${a}${b} 已有长度条件 ${oldText}，与新的 ${exactText || fmt(value)} 冲突；` +
+          '请先移除原来的定长条件再设置。'
+      };
+    }
     ensurePoint(a);
     ensurePoint(b);
     const pos = computePositions();
@@ -2097,12 +1815,7 @@
     const err = validatePointDef(b, def);
     if (err) return { error: err };
     setPointDef(b, def);
-    if (existing) {
-      existing.value = value;
-      existing.exact = exactText;
-    } else {
-      addConditionRecord({ kind: 'length', a, b, value, exact: exactText, points: [b] });
-    }
+    addConditionRecord({ kind: 'length', a, b, value, exact: exactText, points: [b] });
     return { message: `条件：${a}${b} = ${exactText || fmt(value)}（点 ${b} 可沿圆周拖动）` };
   }
 
@@ -2677,6 +2390,7 @@
     state.points.set(foot, {
       name: foot, type: 'foot', from, a: lineA, b: lineB, color: DEFAULT_COLOR
     });
+    markBatchCreated(foot);
     addConditionRecord({
       kind: 'rightAngle', v: foot, a: from, b: lineRef,
       label: `${from}${foot}⊥${lineA}${lineB}`, points: []
@@ -4649,6 +4363,255 @@
     toastTimer = setTimeout(() => els.toast.classList.remove('show'), 2200);
   }
 
+  /* ---------------- 改写已有点的确认 ---------------- */
+
+  let redefineSeq = 0;
+  const pendingRedefines = new Map();
+
+  function redefineReason(def) {
+    if (!def) return '改写点定义';
+    if (def.type === 'dist') return `升级为定长约束：绕 ${def.center} 旋转，半径 ${fmt(def.radius)}`;
+    if (def.type === 'anglePt') return `升级为定角约束：顶点 ${def.v}，基准臂 ${def.p}`;
+    if (def.type === 'equalSegPt') return `升级为等长约束：基准 ${def.c}`;
+    if (def.type === 'equalArcPt') return '升级为等弧约束';
+    if (def.type === 'isoPt') return '升级为等腰顶点约束';
+    return `升级为${POINT_TYPE[def.type] || def.type}约束`;
+  }
+
+  /* 在模型副本上预演升级后的位置：不改 state，只用于展示“原坐标 → 新坐标 / 位移”。
+   * 返回 { rows, blockers }：rows 覆盖全部待提交定义；blockers 非空时禁止确认。 */
+  function defSignature(def) {
+    const keys = ['type', 'a', 'b', 'c', 'd', 'center', 'v', 'p', 'from', 'radius', 'angle', 'side', 'r', 'theta', 'h', 'k'];
+    return keys.map((k) => `${k}:${def && def[k] !== undefined && def[k] !== null ? def[k] : ''}`).join('|');
+  }
+
+  function buildRedefinePreview(plans) {
+    if (!plans || !plans.length || !window.GeoSolver || !window.GeoCore) return { rows: [], blockers: [] };
+    const blockers = [];
+    const byPoint = new Map();
+    for (const plan of plans) {
+      if (!byPoint.has(plan.point)) byPoint.set(plan.point, []);
+      byPoint.get(plan.point).push(plan);
+    }
+    for (const [name, list] of byPoint) {
+      const sigs = new Set(list.map((x) => defSignature(x.def)));
+      if (sigs.size > 1) {
+        blockers.push(`点 ${name} 在同一批里被 ${list.length} 个不同定义同时要求，提交后会互相覆盖`);
+      }
+    }
+    const clone = new Map();
+    for (const [name, p] of state.points) clone.set(name, JSON.parse(JSON.stringify(p)));
+    for (const plan of plans) {
+      const p = clone.get(plan.point);
+      if (!p) {
+        blockers.push(`点 ${plan.point} 不在当前模型中，无法预览其新位置`);
+        continue;
+      }
+      for (const k of Object.keys(p)) {
+        if (k !== 'name' && k !== 'color') delete p[k];
+      }
+      Object.assign(p, plan.def, { name: plan.point, color: p.color || DEFAULT_COLOR });
+    }
+    const before = computePositions();
+    let after;
+    try {
+      after = window.GeoSolver.solve(clone, window.GeoCore);
+    } catch (err) {
+      return { rows: [], blockers: blockers.concat('升级后的位置无法求解') };
+    }
+    const rows = [];
+    for (const plan of plans) {
+      const from = before.get(plan.point);
+      const to = after.get(plan.point);
+      if (!from || !to) {
+        blockers.push(`点 ${plan.point} 的新位置无法确定，升级后图形不可解`);
+        continue;
+      }
+      rows.push({
+        point: plan.point,
+        kind: plan.kind,
+        priorType: plan.priorType,
+        from: { x: from.x, y: from.y },
+        to: { x: to.x, y: to.y },
+        delta: Math.hypot(to.x - from.x, to.y - from.y),
+        reason: redefineReason(plan.def)
+      });
+    }
+    return { rows, blockers: [...new Set(blockers)] };
+  }
+
+  function redefinePreviewHtml(res) {
+    const rows = res.redefinePreview || [];
+    const blockers = res.redefineBlockers || [];
+    const items = rows.map((row) => {
+      const tag = row.kind === 'manual' ? '手绘点改写' : '历史定点升级';
+      return '<div class="redefine-row">' +
+        `<em>${escapeHtml(tag)}</em>` +
+        `<b>${escapeHtml(row.point)}</b>` +
+        `<span class="redefine-from">(${fmt(row.from.x)}, ${fmt(row.from.y)})</span>` +
+        '<span class="redefine-arrow">→</span>' +
+        `<span class="redefine-to">(${fmt(row.to.x)}, ${fmt(row.to.y)})</span>` +
+        `<span class="redefine-delta">位移 ${fmt(row.delta, 3)}</span>` +
+        `<span class="redefine-reason">${escapeHtml(row.reason)}</span>` +
+        '</div>';
+    }).join('');
+    const blocked = blockers.map((text) =>
+      `<div class="redefine-blocker">${escapeHtml(text)}</div>`).join('');
+    if (!items && !blocked) return '';
+    return `<div class="redefine-preview">${items}${blocked}</div>`;
+  }
+
+  function redefineHtml(res, id) {
+    const names = [];
+    for (const e of res.errors || []) {
+      if (typeof e.error !== 'string' || e.error.indexOf(REDEFINE_PREFIX) !== 0) continue;
+      const m = e.error.match(/点 ([A-Z])/);
+      if (m) names.push(m[1]);
+    }
+    const label = names.length ? [...new Set(names)].join('、') : '已有点';
+    const rows = res.redefinePreview || [];
+    const blockers = res.redefineBlockers || [];
+    const hasHistory = rows.some((row) => row.kind === 'history-upgrade');
+    if (blockers.length) {
+      return `<div class="redefine-confirm blocked" data-redefine-id="${id}">` +
+        `<span>这批操作无法安全提交，已阻止确认（画布未改变）：</span>` +
+        redefinePreviewHtml(res) +
+        `<button type="button" class="btn mini" data-redefine="cancel" data-redefine-id="${id}">知道了</button>` +
+        '</div>';
+    }
+    const title = rows.length
+      ? `将按下列方案改写点 ${escapeHtml(label)} 的定义（仅对这一次操作生效）：`
+      : `将改写点 ${escapeHtml(label)} 的定义，原来手动放置的坐标会被覆盖；仅对这一次操作生效。`;
+    return `<div class="redefine-confirm" data-redefine-id="${id}">` +
+      `<span>${title}</span>` +
+      redefinePreviewHtml(res) +
+      `<button type="button" class="btn mini" data-redefine="confirm" data-redefine-id="${id}">` +
+      `${hasHistory ? '确认升级并提交' : '确认改写'}</button>` +
+      `<button type="button" class="btn mini" data-redefine="cancel" data-redefine-id="${id}">取消</button>` +
+      '</div>';
+  }
+
+  /* ---------------- 手动点坐标调整的确认（E_NEED_AUTH） ---------------- */
+  let paramAuthSeq = 0;
+  const pendingParamAuths = new Map();
+
+  function paramAuthHtml(rows, id) {
+    const items = rows.map((row) => {
+      const roleText = row.role === 'vertex' ? '顶点' : row.role === 'anchor' ? '基准臂' : '目标点';
+      return '<div class="redefine-row">' +
+        `<em>${escapeHtml(roleText)}</em>` +
+        `<b>${escapeHtml(row.point)}</b>` +
+        `<span class="redefine-from">(${fmt(row.from.x)}, ${fmt(row.from.y)})</span>` +
+        '<span class="redefine-arrow">→</span>' +
+        `<span class="redefine-to">(${fmt(row.to.x)}, ${fmt(row.to.y)})</span>` +
+        `<span class="redefine-delta">位移 ${fmt(row.delta, 3)}</span>` +
+        `<span class="redefine-reason">为满足 ${escapeHtml(row.label)}</span>` +
+        '</div>';
+    }).join('');
+    return `<div class="param-confirm" data-param-id="${id}">` +
+      '<span>这些点是你手动放置的，满足已知条件需要移动它们（仅本次操作生效）：</span>' +
+      `<div class="redefine-preview">${items}</div>` +
+      `<button type="button" class="btn mini" data-param-auth="confirm" data-param-id="${id}">确认调整</button>` +
+      `<button type="button" class="btn mini" data-param-auth="cancel" data-param-id="${id}">取消</button>` +
+      '</div>';
+  }
+
+  function offerParamAuth(res, container) {
+    const rows = res && res.pendingParamAuth;
+    if (!rows || !rows.length || !container) return null;
+    const id = 'p' + (++paramAuthSeq);
+    pendingParamAuths.set(id, rows.slice());
+    container.classList.remove('hidden');
+    container.insertAdjacentHTML('beforeend', paramAuthHtml(rows, id));
+    return id;
+  }
+
+  /* 确认后按同一份计划写入坐标；任一条件被破坏则整体回滚 */
+  function applyParamAuth(rows) {
+    if (!rows || !rows.length) return { ok: false, error: '没有待确认的调整' };
+    const before = takeSnapshot();
+    const baseline = phaseCErrorSignature(computeGeometryValidation());
+    // 依赖校验：相关点坐标/定义/条件任一变化即判定计划失效，要求重新预览
+    const posNow = computePositions();
+    for (const row of rows) {
+      const currentKey = phaseCDepsKey(row.deps ? row.deps.points : [row.point], posNow);
+      const diff = phaseCDepsDiff(row, currentKey);
+      if (diff) {
+        return { ok: false, error: `点 ${row.point} 的相关输入（${diff}）已变化，本次调整已失效，请重新预览` };
+      }
+    }
+    // 计划可能已过期：只对仍是定点的目标生效，其余情况整体放弃
+    for (const row of rows) {
+      const p = state.points.get(row.point);
+      if (!p || (p.type !== 'fixed' && p.type !== 'free')) {
+        if (window.GeoCore && before) window.GeoCore.restoreState(state, before);
+        validateGeometry();
+        refresh();
+        return { ok: false, error: `点 ${row.point} 的定义已变化，本次调整已失效` };
+      }
+    }
+    rows.forEach((row) => {
+      const p = state.points.get(row.point);
+      p.x = row.to.x;
+      p.y = row.to.y;
+      p.exactX = fmt(row.to.x);
+      p.exactY = fmt(row.to.y);
+    });
+    const now = phaseCErrorSignature(computeGeometryValidation());
+    const introduced = [...now].filter((key) => !baseline.has(key));
+    if (introduced.length) {
+      if (window.GeoCore && before) window.GeoCore.restoreState(state, before);
+      validateGeometry();
+      refresh();
+      return { ok: false, error: '调整后会破坏已有条件，已回滚本次调整' };
+    }
+    const after = takeSnapshot();
+    const names = rows.map((row) => row.point).join('、');
+    pushHistory(`确认调整点 ${names}`, after);
+    validateGeometry();
+    refresh();
+    scheduleAux();
+    scheduleAutosave();
+    return { ok: true, names };
+  }
+
+  function settleParamAuth(id, confirmed) {
+    const rows = pendingParamAuths.get(id);
+    pendingParamAuths.delete(id);
+    document.querySelectorAll(`.param-confirm[data-param-id="${id}"]`).forEach((el) => el.remove());
+    if (!rows) return;
+    if (!confirmed) {
+      toast('已取消调整');
+      return;
+    }
+    const res = applyParamAuth(rows);
+    if (res.ok) toast(`已按确认调整点 ${res.names}`);
+    else toast(res.error);
+  }
+
+  /* 把"需要确认"的结果渲染成可点击的确认条。
+   * 每个待确认请求各自持有一条记录与自己的重跑函数，互不覆盖，授权范围与这条提示一一对应。 */
+  function offerRedefine(res, container, retry) {
+    if (!res || !res.needConfirm || typeof retry !== 'function' || !container) return null;
+    const id = 'r' + (++redefineSeq);
+    pendingRedefines.set(id, retry);
+    container.classList.remove('hidden');
+    container.insertAdjacentHTML('beforeend', redefineHtml(res, id));
+    return id;
+  }
+
+  function settleRedefine(id, confirmed) {
+    const retry = pendingRedefines.get(id);
+    pendingRedefines.delete(id);
+    document.querySelectorAll(`.redefine-confirm[data-redefine-id="${id}"]`).forEach((el) => el.remove());
+    if (!retry) return;
+    if (!confirmed) {
+      toast('已取消改写');
+      return;
+    }
+    retry();
+  }
+
   function syncControls() {
     els.axesToggle.checked = state.settings.axes;
     els.gridToggle.checked = state.settings.grid;
@@ -4675,7 +4638,8 @@
       state.view = { cx: 0, cy: 0, scale: 70 };
       executeText(preset.commands.join('\n'), {
         label: `载入示例：${preset.name}`,
-        recordHistory: false
+        recordHistory: false,
+        allowRedefine: true
       });
     });
     syncControls();
@@ -4684,15 +4648,17 @@
     toast(`已载入示例：${preset.name}`);
   }
 
-  function handleAdd() {
-    const text = els.cmdInput.value;
+  function handleAdd(allowRedefine, pendingText) {
+    const text = typeof pendingText === 'string' ? pendingText : els.cmdInput.value;
     if (!text.trim()) {
       els.cmdInput.focus();
       return;
     }
-    const result = executeText(text, { label: '命令构造' });
+    const result = executeText(text, { label: '命令构造', allowRedefine: allowRedefine === true });
     if (!result.errors.length) els.cmdInput.value = '';
     showMessages(result.added, result.errors);
+    offerRedefine(result, els.msg, () => handleAdd(true, text));
+    offerParamAuth(result, els.msg);
     hideAuto();
     updateIrrHint();
     if (result.changed) refresh();
@@ -4709,6 +4675,19 @@
   }
 
   function bindEvents() {
+    // 改写已有点的确认条是动态插入的，用委托统一处理
+    document.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-redefine]');
+      if (!btn) return;
+      ev.preventDefault();
+      settleRedefine(btn.dataset.redefineId, btn.dataset.redefine === 'confirm');
+    });
+    document.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-param-auth]');
+      if (!btn) return;
+      ev.preventDefault();
+      settleParamAuth(btn.dataset.paramId, btn.dataset.paramAuth === 'confirm');
+    });
     els.nlParseBtn.addEventListener('click', handleNlParse);
     els.nlApplyBtn.addEventListener('click', handleNlApply);
     els.nlInput.addEventListener('input', () => {
@@ -5364,7 +5343,7 @@
     legacy() {
       // 普通构造体系不再提供任何 legacy 执行入口：
       // 旧项目只能在 loadProjectData → importLegacyProject 中由 compileLegacyCommands
-      // 转成标准 Action 后执行；这里即使被构造出来也直接拒绝，绝不回调 applyCommand。
+      // 转成标准 Action 后执行；这里即使被构造出来也直接拒绝。
       return { error: 'legacy Action 已被禁用：旧项目请通过导入迁移流程转换为标准 Action' };
     },
 
@@ -5378,12 +5357,13 @@
       const slot = hasCoords ? null : autoSlot();
       const x = hasCoords ? action.x : slot.x;
       const y = hasCoords ? action.y : slot.y;
-      const point = { name, type: 'fixed', x, y, color: action.color || DEFAULT_COLOR };
+      const point = { name, type: 'fixed', x, y, manual: true, color: action.color || DEFAULT_COLOR };
       if (hasCoords) {
         point.exactX = action.exactX !== undefined && action.exactX !== null ? action.exactX : fmt(x);
         point.exactY = action.exactY !== undefined && action.exactY !== null ? action.exactY : fmt(y);
       }
       state.points.set(name, point);
+      markBatchCreated(name);
       return { message: `点 ${name}(${hasCoords ? point.exactX : fmt(x)}, ${hasCoords ? point.exactY : fmt(y)})` };
     },
 
@@ -5397,28 +5377,47 @@
       const slot = hasCoords ? null : autoSlot();
       const x = hasCoords ? action.x : slot.x;
       const y = hasCoords ? action.y : slot.y;
-      const point = { name, type: 'free', x, y, color: action.color || DEFAULT_COLOR };
+      const point = { name, type: 'free', x, y, manual: true, color: action.color || DEFAULT_COLOR };
       if (hasCoords) {
         point.exactX = action.exactX !== undefined && action.exactX !== null ? action.exactX : fmt(x);
         point.exactY = action.exactY !== undefined && action.exactY !== null ? action.exactY : fmt(y);
       }
+      markBatchCreated(name);
       state.points.set(name, point);
       return { message: `自由动点 ${name}(${point.exactX || fmt(x)}, ${point.exactY || fmt(y)})，可拖动` };
     },
 
-    createDynamicPoint(action) {
+    createDynamicPoint(action, ctx) {
+      const gate = phaseAGateFor(action);
+      if (gate) return gate;
       const name = actionName(action.name);
       if (state.points.has(name)) return { error: `点 ${name} 已存在` };
       const color = action.color || DEFAULT_COLOR;
       if (action.mode === 'onCircle') {
         const center = actionName(action.center);
         if (name === center) return { error: '动点不能与圆心重名' };
-        const circle = findCircleByCenter(center);
-        if (!circle) return { error: `圆 ${center} 不存在，请先作圆` };
+        const circles = circlesAtCenter(center);
+        if (!circles.length) return { error: `圆 ${center} 不存在，请先作圆` };
+        let circle = null;
+        if (Number.isFinite(action.radius)) {
+          circle = circles.find((c) => Math.abs(c.r - action.radius) <= GEOM_EPS) || null;
+          if (!circle) {
+            return { error: `圆心 ${center} 上没有半径为 ${fmt(action.radius)} 的圆` };
+          }
+        } else if (circles.length > 1) {
+          const radii = circles.map((c) => fmt(c.r)).join('、');
+          return {
+            error: `圆心 ${center} 有 ${circles.length} 个同心圆（半径 ${radii}），不能默认选一个；` +
+              `请写成「动点${name}在圆${center}(${fmt(circles[0].r)})上」指定半径，或先删除多余的圆。`
+          };
+        } else {
+          circle = circles[0];
+          markBatchCreated(name);
+        }
         state.points.set(name, {
           name, type: 'onCircle', center, radius: circle.r, theta: initialCircleTheta(circle), color
         });
-        return { message: `动点 ${name} 在圆 ${center} 上滑动` };
+        return { message: `动点 ${name} 在圆 ${center}（半径 ${fmt(circle.r)}）上滑动` };
       }
       if (action.mode === 'onSeg' || action.mode === 'onLine' || action.mode === 'onRay') {
         const a = actionName(action.a);
@@ -5426,6 +5425,7 @@
         if (name === a || name === b) return { error: '动点不能与端点重名' };
         if (a === b) return { error: '动点所在线的两个定义点不能相同' };
         const created = [];
+        markBatchCreated(name);
         ensurePoint(a, created);
         ensurePoint(b, created);
         state.points.set(name, {
@@ -5441,6 +5441,7 @@
         const y = hasCoords ? action.y : slot.y;
         const point = { name, type: 'free', x, y, color };
         if (hasCoords) {
+        markBatchCreated(name);
           point.exactX = action.exactX !== undefined && action.exactX !== null ? action.exactX : fmt(x);
           point.exactY = action.exactY !== undefined && action.exactY !== null ? action.exactY : fmt(y);
         }
@@ -5498,7 +5499,9 @@
       return { message: `圆 ${center}（半径 ${exact}）${createdNote(created)}` };
     },
 
-    createMidpoint(action) {
+    createMidpoint(action, ctx) {
+      const gate = phaseAGateFor(action);
+      if (gate) return gate;
       const name = actionName(action.name);
       const a = actionName(action.a);
       const b = actionName(action.b);
@@ -5509,10 +5512,13 @@
       ensurePoint(a, created);
       ensurePoint(b, created);
       state.points.set(name, { name, type: 'mid', a, b, color: action.color || DEFAULT_COLOR });
+      markBatchCreated(name);
       return { message: `中点 ${name}（${a}${b} 的中点）${createdNote(created)}` };
     },
 
-    createIntersection(action) {
+    createIntersection(action, ctx) {
+      const gate = phaseAGateFor(action);
+      if (gate) return gate;
       const name = actionName(action.name);
       const a = actionName(action.a);
       const b = actionName(action.b);
@@ -5535,17 +5541,22 @@
       if (!A || !B || !C || !D) return { error: '交点依赖的点暂时无法确定' };
       if (!lineIntersection(A, B, C, D)) return { error: '两条直线平行或重合，没有交点' };
       state.points.set(name, { name, type: 'inter', a, b, c, d, color: action.color || DEFAULT_COLOR });
+      markBatchCreated(name);
       return { message: `交点 ${name}（直线 ${a}${b} 与 ${c}${d}）${createdNote(created)}` };
     },
 
-    createFoot(action) {
+    createFoot(action, ctx) {
+      const gate = phaseAGateFor(action);
+      if (gate) return gate;
       return addPerpendicularFoot(
         actionName(action.name), actionName(action.from),
         actionName(action.a), actionName(action.b)
       );
     },
 
-    createBisectorPoint(action) {
+    createBisectorPoint(action, ctx) {
+      const gate = phaseAGateFor(action);
+      if (gate) return gate;
       const name = actionName(action.name);
       const V = state.points.get(actionName(action.v));
       const A = state.points.get(actionName(action.a));
@@ -5572,11 +5583,15 @@
       return { message: `角平分点 ${name}（∠${actionName(action.a)}${actionName(action.v)}${actionName(action.b)}）` };
     },
 
-    setDistance(action) {
+    setDistance(action, ctx) {
+      const gate = phaseAGateFor(action);
+      if (gate) return gate;
       return addLengthCondition(actionName(action.a), actionName(action.b), action.value, action.exact);
     },
 
-    setAngle(action) {
+    setAngle(action, ctx) {
+      const gate = phaseAGateFor(action);
+      if (gate) return gate;
       return addAngleCondition(actionName(action.a), actionName(action.v), actionName(action.b), action.value);
     },
 
@@ -5593,26 +5608,33 @@
       ensurePoint(v, created);
       ensurePoint(b, created);
       const exact = action.exact !== undefined && action.exact !== null ? action.exact : fmt(action.value);
-      addConditionRecord({
+      const record = addConditionRecord({
         kind: 'givenAngle', v, a, b, value: action.value,
         label: `∠${a}${v}${b}=${exact}°`, points: []
       });
+      if (batchPointSnapshot && record) batchGivenAngleIds.push(record.id);
       return { message: `已知角：∠${a}${v}${b}=${exact}°${createdNote(created)}` };
     },
 
-    setEqualSegments(action) {
+    setEqualSegments(action, ctx) {
+      const gate = phaseAGateFor(action);
+      if (gate) return gate;
       return addEqualSegCondition(
         actionName(action.a), actionName(action.b), actionName(action.c), actionName(action.d)
       );
     },
 
-    setEqualArcs(action) {
+    setEqualArcs(action, ctx) {
+      const gate = phaseAGateFor(action);
+      if (gate) return gate;
       return addEqualArcCondition(
         actionName(action.a), actionName(action.b), actionName(action.c), actionName(action.d)
       );
     },
 
-    setShape(action) {
+    setShape(action, ctx) {
+      const gate = phaseAGateFor(action);
+      if (gate) return gate;
       return addSpecialShape(
         action.shapeType,
         (action.points || []).map(actionName),
@@ -5717,6 +5739,1025 @@
 
   actionEngine.registerMany(ACTION_HANDLERS);
 
+  /* ============================ Phase A：定义权选择 ============================
+   * 只决定“批内谁有资格成为点的基础定义”，不做拓扑排序、不做参数反解。
+   * 决策只依赖动作内容（优先级 + canonical ID），与书写顺序无关。 */
+  const DEFINITION_PRIORITY = {
+    createMidpoint: 1,
+    createFoot: 1,
+    createIntersection: 1,
+    createBisectorPoint: 1,
+    createDynamicPoint: 1,
+    setShape: 2,
+    setDistance: 3,
+    setEqualSegments: 4,
+    setAngle: 5,
+    setEqualArcs: 6
+  };
+
+  let currentPhaseAPlan = null;
+
+  function canonNum(n) {
+    return Number.isFinite(n) ? String(Math.round(n * 1e6) / 1e6) : '';
+  }
+
+  /* 把一个定义型 Action 规范化：目标点、声明键（去重用）、canonical ID（定权用） */
+  function phaseACanonical(action) {
+    const type = action && action.type;
+    const priority = DEFINITION_PRIORITY[type];
+    if (!priority) return null;
+    const nm = (x) => String(actionName(x) || '');
+    if (type === 'setDistance') {
+      const a = nm(action.a);
+      const b = nm(action.b);
+      if (!a || !b || a === b) return null;
+      const pair = [a, b].sort();
+      return {
+        type, priority,
+        targets: [pair[1]],
+        anchor: pair[0],
+        valueText: canonNum(action.value),
+        dedupeKey: `L:${pair.join('')}`,
+        id: `L:${pair.join('')}:${canonNum(action.value)}`,
+        label: `${pair.join('')}=${canonNum(action.value)}`
+      };
+    }
+    if (type === 'setAngle') {
+      const v = nm(action.v);
+      const arms = [nm(action.a), nm(action.b)].sort();
+      if (!v || !arms[0] || !arms[1] || arms[0] === v || arms[1] === v || arms[0] === arms[1]) return null;
+      return {
+        type, priority,
+        targets: [arms[1]],
+        anchor: arms[0],
+        vertex: v,
+        valueText: canonNum(action.value),
+        dedupeKey: `A:${v}:${arms.join('')}`,
+        id: `A:${v}:${arms.join('')}:${canonNum(action.value)}`,
+        label: `∠${arms[0]}${v}${arms[1]}=${canonNum(action.value)}°`
+      };
+    }
+    if (type === 'setEqualSegments' || type === 'setEqualArcs') {
+      const names = [nm(action.a), nm(action.b), nm(action.c), nm(action.d)];
+      if (names.some((n) => !n)) return null;
+      const key = names.slice().sort().join('');
+      return {
+        type, priority,
+        targets: [names[3]],
+        valueText: '',
+        dedupeKey: `${type}:${key}`,
+        id: `${type}:${key}`,
+        label: `${type === 'setEqualSegments' ? '等长' : '等弧'} ${names.join('')}`
+      };
+    }
+    if (type === 'setShape') {
+      const pts = (action.points || []).map(nm);
+      const cfg = SHAPE_DEF[action.shapeType];
+      if (!cfg || pts.length !== cfg.count || pts.some((n) => !n)) return null;
+      const targets = pts.filter((_, i) => cfg.bases.indexOf(i) < 0);
+      return {
+        type, priority,
+        targets,
+        valueText: '',
+        dedupeKey: `S:${action.shapeType}:${pts.slice().sort().join('')}`,
+        id: `S:${action.shapeType}:${pts.slice().sort().join('')}`,
+        label: `${SPECIAL_SHAPES[action.shapeType] || action.shapeType} ${pts.join('')}`
+      };
+    }
+    const name = nm(action.name);
+    if (!name) return null;
+    return {
+      type, priority,
+      targets: [name],
+      valueText: '',
+      dedupeKey: `${type}:${name}`,
+      id: `${type}:${name}`,
+      label: `${type} ${name}`
+    };
+  }
+
+  function phaseAError(index, label, error, code) {
+    return { index, line: label || 'Action', error, code: code || 'E_DEFINITION_CONFLICT' };
+  }
+
+  /* 返回 { plan: Map<index, entry>, errors: [] }；errors 非空表示整批在 Phase A 就被否决 */
+  function resolveDefinitionPlan(list) {
+    const entries = [];
+    list.forEach((action, index) => {
+      if (!action || typeof action !== 'object') return;
+      const canonical = phaseACanonical(action);
+      if (canonical) entries.push(Object.assign({ index, action }, canonical));
+    });
+    const plan = new Map();
+    const errors = [];
+
+    // 1) 同一量层：同 pair / 同角同臂 的重复与冲突
+    const groups = new Map();
+    for (const e of entries) {
+      if (!groups.has(e.dedupeKey)) groups.set(e.dedupeKey, []);
+      groups.get(e.dedupeKey).push(e);
+    }
+    const survivors = [];
+    for (const [key, group] of groups) {
+      const values = [...new Set(group.map((e) => e.valueText))];
+      if (values.length > 1) {
+        errors.push(phaseAError(group[1].index, group[1].label,
+          `${group[0].label.split('=')[0]} 同时被指定为 ${values.join(' 与 ')}（数学条件冲突，不能靠书写顺序化解）`,
+          'E_MATH_CONFLICT'));
+        continue;
+      }
+      const ordered = group.slice().sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+      survivors.push(ordered[0]);
+      for (const dup of ordered.slice(1)) {
+        plan.set(dup.index, { role: 'duplicate', info: dup, message: `${dup.label} 重复声明，已合并` });
+      }
+    }
+
+    // 2) 目标点层：同一点只有一个 base，按 (优先级, canonical ID) 定权
+    const byTarget = new Map();
+    for (const e of survivors) {
+      for (const target of e.targets) {
+        if (!byTarget.has(target)) byTarget.set(target, []);
+        byTarget.get(target).push(e);
+      }
+    }
+    const baseOf = new Map();
+    for (const [target, list2] of byTarget) {
+      const ordered = list2.slice().sort((x, y) => (
+        x.priority !== y.priority ? x.priority - y.priority : (x.id < y.id ? -1 : x.id > y.id ? 1 : 0)
+      ));
+      baseOf.set(target, ordered[0]);
+    }
+
+    // 3) 失权处理：仅定长/定角可降级为断言；其余整项拒绝
+    for (const e of survivors) {
+      const lostTargets = e.targets.filter((t) => baseOf.get(t) !== e);
+      if (!lostTargets.length) {
+        plan.set(e.index, { role: 'base', info: e });
+        continue;
+      }
+      const target = lostTargets[0];
+      const winner = baseOf.get(target);
+      const downgradable = (e.type === 'setDistance' || e.type === 'setAngle');
+      const winnerLeavesParam = winner && (winner.type === 'setDistance' || winner.type === 'setAngle');
+      if (downgradable && winnerLeavesParam) {
+        plan.set(e.index, {
+          role: 'downgrade',
+          info: e,
+          baseIndex: winner.index,
+          message: `${e.label} 与 ${winner.label} 争用点 ${target}，按定义权规则降级为断言`
+        });
+        continue;
+      }
+      if (downgradable) {
+        // 目标点由构造/形状完全确定，断言无从调整 —— 保持既有拒绝口径
+        plan.set(e.index, {
+          role: 'reject',
+          info: e,
+          message: `点 ${target} 已由${winner ? winner.label : '其它构造'}确定，不能再添加冲突条件`
+        });
+        continue;
+      }
+      plan.set(e.index, {
+        role: 'reject',
+        info: e,
+        message: `${e.label} 与 ${winner ? winner.label : '其它定义'} 争用点 ${target}，` +
+          '该条件无法降级为可求解断言（会丢失条件），已拒绝执行'
+      });
+    }
+
+    return { plan, errors };
+  }
+
+  function phaseAGateFor(action) {
+    if (!currentPhaseAPlan || !action || typeof action !== 'object') return null;
+    const entry = currentPhaseAPlan.get(action);
+    if (!entry || entry.role === 'base') return null;
+    if (entry.role === 'reject') return { error: entry.message, definitionRejected: true };
+    return {
+      message: entry.message,
+      downgraded: {
+        action: entry.info.type,
+        label: entry.info.label,
+        target: entry.info.targets[0],
+        role: entry.role
+      }
+    };
+  }
+
+  /* ============================ Phase B：拓扑执行 ============================
+   * 只做“按依赖排序 + 执行后自检”，不做参数反解、不做数值求解、不做全局回溯。 */
+
+  const PHASE_B_REFS = {
+    createMidpoint: ['a', 'b'],
+    createFoot: ['from', 'a', 'b'],
+    createIntersection: ['a', 'b', 'c', 'd'],
+    createBisectorPoint: ['v', 'a', 'b'],
+    createSegment: ['a', 'b'],
+    createLine: ['a', 'b'],
+    createRay: ['a', 'b'],
+    setDistance: ['a', 'b'],
+    setAngle: ['a', 'v', 'b'],
+    setEqualSegments: ['a', 'b', 'c', 'd'],
+    setEqualArcs: ['a', 'b', 'c', 'd'],
+    setGivenAngle: ['a', 'v', 'b'],
+    addRelation: ['a', 'b', 'c', 'd'],
+    showAngle: ['a', 'v', 'b']
+  };
+
+  function phaseBRefs(action) {
+    if (!action || !action.type) return [];
+    if (action.type === 'createDynamicPoint') {
+      if (action.mode === 'onCircle') return [actionName(action.center)].filter(Boolean);
+      if (action.mode === 'free') return [];
+      return [actionName(action.a), actionName(action.b)].filter(Boolean);
+    }
+    // createPolygon 的顶点由它自己 ensure，视为起点，不构成依赖
+    if (action.type === 'createPolygon') return [];
+    if (action.type === 'createCircle') return [actionName(action.center)].filter(Boolean);
+    const keys = PHASE_B_REFS[action.type];
+    if (!keys) return [];
+    return keys.map((k) => actionName(action[k])).filter(Boolean);
+  }
+
+  /* 该节点会“定义”的点：Phase A 的 base 目标，或本节点新建的点 */
+  function phaseBDefines(action, entry) {
+    const out = new Set();
+    if (entry && entry.info && entry.info.targets) entry.info.targets.forEach((n) => out.add(n));
+    if (action && action.type &&
+      /^create(Point|FreePoint|Midpoint|Foot|Intersection|BisectorPoint|DynamicPoint)$/.test(action.type)) {
+      const name = actionName(action.name);
+      if (name) out.add(name);
+    }
+    return out;
+  }
+
+  /* 该节点会“补建”的点：缺失时按既有语义自动生成（不构成定义权） */
+  function phaseBEnsures(action) {
+    const out = new Set();
+    if (!action || !action.type) return out;
+    if (/^create(Segment|Line|Ray)$/.test(action.type)) {
+      [actionName(action.a), actionName(action.b)].forEach((n) => n && out.add(n));
+    }
+    if (action.type === 'createCircle') {
+      const center = actionName(action.center);
+      if (center) out.add(center);
+    }
+    if (action.type === 'createPolygon') (action.points || []).forEach((n) => out.add(actionName(n)));
+    // setShape 会用 ensureBasePoint 补齐缺失的基点
+    if (action.type === 'setShape') (action.points || []).forEach((n) => out.add(actionName(n)));
+    (Array.isArray(action.autoPoints) ? action.autoPoints : []).forEach((n) => {
+      const v = actionName(n);
+      if (v) out.add(v);
+    });
+    return out;
+  }
+
+  const PHASE_B_RANK = {
+    createPoint: 0, createFreePoint: 0,
+    createSegment: 1, createLine: 1, createRay: 1, createCircle: 1, createPolygon: 1,
+    createMidpoint: 2, createFoot: 2, createIntersection: 2, createBisectorPoint: 2, createDynamicPoint: 2,
+    setShape: 3, setDistance: 4, setEqualSegments: 4, setAngle: 5, setEqualArcs: 5
+  };
+
+  function phaseBSortKey(action, entry, index) {
+    const rank = PHASE_B_RANK[action && action.type] !== undefined ? PHASE_B_RANK[action.type] : 6;
+    const body = entry && entry.info && entry.info.id
+      ? entry.info.id
+      : (action && action.type ? action.type : 'action') + ':' + (actionName(action && action.name) || '');
+    return rank + ':' + body + ':' + index;
+  }
+
+  function phaseBOrder(execList, planByAction) {
+    const descriptors = execList.map((action, index) => {
+      const entry = planByAction.get(action);
+      // 降级/重复/拒绝的动作执行时是空转，不参与依赖图、也不产出任何点
+      const idle = !!(entry && entry.role !== 'base');
+      return {
+        index,
+        action,
+        entry,
+        isBase: !!(entry && entry.role === 'base'),
+        idle,
+        defines: idle ? new Set() : phaseBDefines(action, entry),
+        ensures: idle ? new Set() : phaseBEnsures(action),
+        refs: idle ? [] : phaseBRefs(action),
+        key: phaseBSortKey(action, entry, index)
+      };
+    });
+
+    const definedBy = new Map();
+    const ensuredBy = new Map();
+    const pushIndex = (map, name, index) => {
+      if (!map.has(name)) map.set(name, []);
+      map.get(name).push(index);
+    };
+    for (const d of descriptors) {
+      d.defines.forEach((name) => pushIndex(definedBy, name, d.index));
+      d.ensures.forEach((name) => pushIndex(ensuredBy, name, d.index));
+    }
+
+    // 缺失父点：既不在模型，也没有任何节点定义或补建它
+    const errors = [];
+    for (const d of descriptors) {
+      for (const ref of d.refs) {
+        if (d.defines.has(ref) || d.ensures.has(ref)) continue;
+        if (state.points.has(ref)) continue;
+        if (definedBy.has(ref) || ensuredBy.has(ref)) continue;
+        errors.push({
+          index: d.index,
+          line: d.entry && d.entry.info ? d.entry.info.label : (d.action.type || '操作'),
+          error: '点 ' + ref + ' 既不在模型中，也没有在本批次里被构造出来（缺失父点）',
+          code: 'E_NO_PARAM'
+        });
+      }
+    }
+    if (errors.length) return { order: [], errors, code: 'E_NO_PARAM' };
+
+    // 依赖边：定义者 → 使用者；无定义者时，未存在的点才等待补建者（自身补建则不等）
+    const edges = new Array(descriptors.length).fill(null).map(() => []);
+    const indeg = new Array(descriptors.length).fill(0);
+    for (const d of descriptors) {
+      for (const ref of d.refs) {
+        const definers = (definedBy.get(ref) || []).filter((i) => i !== d.index);
+        let sources = definers;
+        if (!sources.length) {
+          if (state.points.has(ref)) continue;
+          // 只有“起点型”动作的补建才构成先后关系（点/自由点/线/圆/多边形/形状）
+          sources = (ensuredBy.get(ref) || []).filter((i) => i !== d.index &&
+            /^(create(Point|FreePoint|Polygon)|setShape)$/.test(descriptors[i].action.type || ''));
+        }
+        for (const i of sources) {
+          if (edges[i].indexOf(d.index) >= 0) continue;
+          edges[i].push(d.index);
+          indeg[d.index] += 1;
+        }
+      }
+    }
+
+    const ready = [];
+    for (let i = 0; i < descriptors.length; i += 1) if (indeg[i] === 0) ready.push(i);
+    const order = [];
+    while (ready.length) {
+      ready.sort((x, y) => {
+        const kx = descriptors[x].key;
+        const ky = descriptors[y].key;
+        if (kx !== ky) return kx < ky ? -1 : 1;
+        return x - y;
+      });
+      const current = ready.shift();
+      order.push(current);
+      for (const next of edges[current]) {
+        indeg[next] -= 1;
+        if (indeg[next] === 0) ready.push(next);
+      }
+    }
+    if (order.length !== descriptors.length) {
+      const stuck = descriptors.filter((d) => order.indexOf(d.index) < 0).map((d) => d.key);
+      return {
+        order: [],
+        code: 'E_CYCLE',
+        errors: [{
+          index: 0,
+          line: '依赖图',
+          error: '这些构造互相依赖，形成环，无法确定执行顺序：' + stuck.join('、'),
+          code: 'E_CYCLE'
+        }]
+      };
+    }
+    return { order, errors: [] };
+  }
+
+  /* 执行后自检：base 定义必须真的落地，否则视为静默失败 */
+  function phaseBSelfCheck(execList, planByAction) {
+    for (const action of execList) {
+      const entry = planByAction.get(action);
+      if (!entry || entry.role !== 'base' || !entry.info) continue;
+      const info = entry.info;
+      const target = info.targets && info.targets[0];
+      if (!target) continue;
+      const p = state.points.get(target);
+      if (!p) return `点 ${target} 在执行后不存在`;
+      if (info.type === 'setDistance' && p.type !== 'dist') return `点 ${target} 未按定长条件定义（实际 ${p.type}）`;
+      if (info.type === 'setAngle' && p.type !== 'anglePt') return `点 ${target} 未按定角条件定义（实际 ${p.type}）`;
+    }
+    return null;
+  }
+
+  /* ============================ Phase C：断言参数反解 ============================
+   * 单参数、闭式解：只调整“降级为断言”的条件所涉及点的一个自由参数。
+   * 不引入数值求解、不做多参数联立、不做全局回溯。 */
+  const PHASE_C_EPS = 1e-9;
+  /* 角度容差与 Validator 统一，避免出现“求解器认为合格、验证器认为不合格”的边界 */
+  function phaseCAngleTol() {
+    const tol = window.GeoValidator && window.GeoValidator.TOLERANCE;
+    return tol && Number.isFinite(tol.angleDeg) ? tol.angleDeg : 1e-3;
+  }
+  const PHASE_C_TOL_LEN = 1e-6;
+
+  function phaseCDist(a, b) {
+    return Math.hypot(a.x - b.x, a.y - b.y);
+  }
+
+  /* 点沿某个自由参数的轨迹：circle（圆心/半径）或 line（基点/方向） */
+  function phaseCLocus(p, pos) {
+    if (!p) return null;
+    const at = (n) => (n ? pos.get(n) : null);
+    switch (p.type) {
+      case 'dist': {
+        const C = at(p.center);
+        if (!C || !Number.isFinite(p.radius)) return null;
+        return { kind: 'circle', c: C, R: p.radius, param: 'theta', domain: [-Infinity, Infinity] };
+      }
+      case 'onCircle': {
+        const C = at(p.center);
+        if (!C || !Number.isFinite(p.radius)) return null;
+        return { kind: 'circle', c: C, R: p.radius, param: 'theta', domain: [-Infinity, Infinity] };
+      }
+      case 'equalSegPt': {
+        const A = at(p.a); const B = at(p.b); const C = at(p.c);
+        if (!A || !B || !C) return null;
+        return { kind: 'circle', c: C, R: phaseCDist(A, B), param: 'theta', domain: [-Infinity, Infinity] };
+      }
+      case 'thales': {
+        const A = at(p.a); const C = at(p.c);
+        if (!A || !C) return null;
+        return {
+          kind: 'circle',
+          c: { x: (A.x + C.x) / 2, y: (A.y + C.y) / 2 },
+          R: phaseCDist(A, C) / 2,
+          param: 'phi',
+          domain: [-Infinity, Infinity]
+        };
+      }
+      case 'isoPt':
+      case 'rhombusD': {
+        const A = at(p.a); const B = at(p.b);
+        if (!A || !B) return null;
+        return { kind: 'circle', c: A, R: phaseCDist(A, B), param: 'phi', domain: [-Infinity, Infinity] };
+      }
+      case 'onSeg':
+      case 'onLine':
+      case 'onRay': {
+        const A = at(p.a); const B = at(p.b);
+        if (!A || !B) return null;
+        const dir = { x: B.x - A.x, y: B.y - A.y };
+        const domain = p.type === 'onSeg' ? [0, 1] : (p.type === 'onRay' ? [0, Infinity] : [-Infinity, Infinity]);
+        return { kind: 'line', base: A, dir, param: 't', domain };
+      }
+      case 'anglePt': {
+        const V = at(p.v); const P = at(p.p);
+        if (!V || !P) return null;
+        const ang = Math.atan2(P.y - V.y, P.x - V.x) + (p.side || 1) * p.angle;
+        return {
+          kind: 'line',
+          base: V,
+          dir: { x: Math.cos(ang), y: Math.sin(ang) },
+          param: 'r',
+          domain: [PHASE_C_EPS, Infinity]
+        };
+      }
+      case 'rectD':
+      case 'rtrapD': {
+        const A = at(p.a); const B = at(p.b);
+        if (!A || !B) return null;
+        const len = phaseCDist(A, B);
+        if (len < PHASE_C_EPS) return null;
+        return {
+          kind: 'line',
+          base: A,
+          dir: { x: -(B.y - A.y) / len, y: (B.x - A.x) / len },
+          param: 'h',
+          domain: [-Infinity, Infinity]
+        };
+      }
+      case 'trapC':
+      case 'rtrapC': {
+        const A = at(p.a); const B = at(p.b); const D = at(p.d);
+        if (!A || !B || !D) return null;
+        return { kind: 'line', base: D, dir: { x: B.x - A.x, y: B.y - A.y }, param: 'k', domain: [-Infinity, Infinity] };
+      }
+      case 'bisectorPt': {
+        const V = at(p.v); const A = at(p.a); const B = at(p.b);
+        if (!V || !A || !B || !window.GeoCore) return null;
+        const bis = window.GeoCore.angleBisector(V, A, B);
+        if (!bis) return null;
+        return { kind: 'line', base: V, dir: bis.direction, param: 'distance', domain: [PHASE_C_EPS, Infinity] };
+      }
+      default:
+        return null;
+    }
+  }
+
+  function phaseCPointAt(locus, t) {
+    if (locus.kind === 'circle') {
+      return { x: locus.c.x + locus.R * Math.cos(t), y: locus.c.y + locus.R * Math.sin(t) };
+    }
+    return { x: locus.base.x + locus.dir.x * t, y: locus.base.y + locus.dir.y * t };
+  }
+
+  /* 定长断言：|P(τ) − Q| = L → 返回候选 τ */
+  function phaseCSolveLength(locus, Q, L) {
+    const out = [];
+    if (!(L > 0) || !Q) return out;
+    if (locus.kind === 'circle') {
+      const d = phaseCDist(locus.c, Q);
+      const R = locus.R;
+      if (d < PHASE_C_EPS || R < PHASE_C_EPS) return out;
+      const cosV = (R * R + d * d - L * L) / (2 * R * d);
+      if (cosV < -1 - 1e-12 || cosV > 1 + 1e-12) return out;
+      const phi = Math.atan2(Q.y - locus.c.y, Q.x - locus.c.x);
+      const delta = Math.acos(Math.max(-1, Math.min(1, cosV)));
+      out.push(phi + delta, phi - delta);
+      return out;
+    }
+    const a = locus.dir.x * locus.dir.x + locus.dir.y * locus.dir.y;
+    if (a < PHASE_C_EPS) return out;
+    const wx = locus.base.x - Q.x;
+    const wy = locus.base.y - Q.y;
+    const b = 2 * (locus.dir.x * wx + locus.dir.y * wy);
+    const c = wx * wx + wy * wy - L * L;
+    const disc = b * b - 4 * a * c;
+    if (disc < -1e-12) return out;
+    const root = Math.sqrt(Math.max(0, disc));
+    out.push((-b + root) / (2 * a), (-b - root) / (2 * a));
+    return out;
+  }
+
+  /* 定角断言：∠X V P = α（P 为动臂）→ P 落在过 V 的两条射线上 */
+  function phaseCSolveAngle(locus, V, X, alphaDeg) {
+    const out = [];
+    const alpha = alphaDeg * Math.PI / 180;
+    const base = Math.atan2(X.y - V.y, X.x - V.x);
+    const dirs = [
+      { x: Math.cos(base + alpha), y: Math.sin(base + alpha) },
+      { x: Math.cos(base - alpha), y: Math.sin(base - alpha) }
+    ];
+    for (const dir of dirs) {
+      if (locus.kind === 'circle') {
+        // P(t) = V + t·dir；|P − c|² = R² → t² + 2t·dir·(V−c) + |V−c|² − R² = 0
+        const ox = V.x - locus.c.x;
+        const oy = V.y - locus.c.y;
+        const b = 2 * (dir.x * ox + dir.y * oy);
+        const c = ox * ox + oy * oy - locus.R * locus.R;
+        const disc = b * b - 4 * c;
+        if (disc < -1e-12) continue;
+        const root = Math.sqrt(Math.max(0, disc));
+        for (const t of [(-b + root) / 2, (-b - root) / 2]) {
+          if (t <= PHASE_C_EPS) continue;
+          out.push(Math.atan2(V.y + dir.y * t - locus.c.y, V.x + dir.x * t - locus.c.x));
+        }
+      } else {
+        // B0 + t·D1 = V + s·D2 → t = −(r×D2)/(D1×D2)，s = −(r×D1)/(D1×D2)，r = B0 − V
+        const denom = locus.dir.x * dir.y - locus.dir.y * dir.x;
+        if (Math.abs(denom) < 1e-12) continue;
+        const rx = locus.base.x - V.x;
+        const ry = locus.base.y - V.y;
+        const t = -(rx * dir.y - ry * dir.x) / denom;
+        const s = -(rx * locus.dir.y - ry * locus.dir.x) / denom;
+        if (s <= PHASE_C_EPS) continue;
+        out.push(t);
+      }
+    }
+    return out;
+  }
+
+  function phaseCAngleDeg(P, V, X) {
+    if (!window.GeoCore) return NaN;
+    return window.GeoCore.angleDeg(V, P, X);
+  }
+
+  function phaseCInDomain(locus, t) {
+    const d = locus.domain || [-Infinity, Infinity];
+    return t >= d[0] - 1e-9 && t <= d[1] + 1e-9;
+  }
+
+  function phaseCPickNearest(locus, candidates, current) {
+    let best = null;
+    for (const t of candidates) {
+      if (!Number.isFinite(t) || !phaseCInDomain(locus, t)) continue;
+      const dist = locus.kind === 'circle'
+        ? Math.abs(Math.atan2(Math.sin(t - current), Math.cos(t - current)))
+        : Math.abs(t - current);
+      if (!best || dist < best.dist) best = { value: t, dist };
+    }
+    return best;
+  }
+
+  function phaseCCircleCircle(c1, r1, c2, r2) {
+    const dx = c2.x - c1.x;
+    const dy = c2.y - c1.y;
+    const d = Math.hypot(dx, dy);
+    if (d < 1e-12) return [];
+    if (d > r1 + r2 + 1e-9 || d < Math.abs(r1 - r2) - 1e-9) return [];
+    const a = (r1 * r1 - r2 * r2 + d * d) / (2 * d);
+    const h2 = r1 * r1 - a * a;
+    if (h2 < -1e-9) return [];
+    const h = Math.sqrt(Math.max(0, h2));
+    const mx = c1.x + (a * dx) / d;
+    const my = c1.y + (a * dy) / d;
+    const rx = (-dy / d) * h;
+    const ry = (dx / d) * h;
+    return [{ x: mx + rx, y: my + ry }, { x: mx - rx, y: my - ry }];
+  }
+
+  function phaseCLineCircle(locus, c, R) {
+    const ox = locus.base.x - c.x;
+    const oy = locus.base.y - c.y;
+    const a = locus.dir.x * locus.dir.x + locus.dir.y * locus.dir.y;
+    if (a < PHASE_C_EPS) return [];
+    const b = 2 * (locus.dir.x * ox + locus.dir.y * oy);
+    const cc = ox * ox + oy * oy - R * R;
+    const disc = b * b - 4 * a * cc;
+    if (disc < -1e-12) return [];
+    const root = Math.sqrt(Math.max(0, disc));
+    return [(-b + root) / (2 * a), (-b - root) / (2 * a)].map((t) => ({
+      x: locus.base.x + locus.dir.x * t,
+      y: locus.base.y + locus.dir.y * t
+    }));
+  }
+
+  function phaseCParamOfPoint(locus, pt) {
+    if (locus.kind === 'circle') return Math.atan2(pt.y - locus.c.y, pt.x - locus.c.x);
+    const dd = locus.dir.x * locus.dir.x + locus.dir.y * locus.dir.y;
+    if (dd < PHASE_C_EPS) return NaN;
+    return ((pt.x - locus.base.x) * locus.dir.x + (pt.y - locus.base.y) * locus.dir.y) / dd;
+  }
+
+  /* 顶点候选：∠XVP = α 且 V 在轨迹上 → V 落在“以 XP 为弦、张角 α”的两段圆弧上 */
+  function phaseCVertexCandidates(locus, X, P, alphaDeg) {
+    const alpha = (alphaDeg * Math.PI) / 180;
+    const sinA = Math.sin(alpha);
+    if (!(Math.abs(sinA) > 1e-6)) return [];
+    const cxp = phaseCDist(X, P);
+    if (cxp < 1e-9) return [];
+    const R = Math.abs(cxp / (2 * sinA));
+    const d = Math.abs(cxp / (2 * Math.tan(alpha)));
+    const mx = (X.x + P.x) / 2;
+    const my = (X.y + P.y) / 2;
+    const nx = -(P.y - X.y) / cxp;
+    const ny = (P.x - X.x) / cxp;
+    const centers = [
+      { x: mx + nx * d, y: my + ny * d },
+      { x: mx - nx * d, y: my - ny * d }
+    ];
+    const out = [];
+    for (const c of centers) {
+      const pts = locus.kind === 'circle'
+        ? phaseCCircleCircle(c, R, locus.c, locus.R)
+        : phaseCLineCircle(locus, c, R);
+      for (const pt of pts) {
+        const t = phaseCParamOfPoint(locus, pt);
+        if (Number.isFinite(t)) out.push(t);
+      }
+    }
+    return out;
+  }
+
+  /* 断言谓词：用当前坐标判断该断言是否成立 */
+  function phaseCAssertionPredicate(entry) {
+    const info = entry.info;
+    const action = info.action;
+    if (!action) return null;
+    if (info.type === 'setDistance') {
+      const X = actionName(action.a);
+      const Y = actionName(action.b);
+      const target = Number(action.value);
+      return (pos) => {
+        const A = pos.get(X); const B = pos.get(Y);
+        return !!A && !!B && Math.abs(phaseCDist(A, B) - target) <= PHASE_C_TOL_LEN;
+      };
+    }
+    if (info.type === 'setAngle') {
+      const V = info.vertex;
+      const X = info.anchor;
+      const Y = info.targets[0];
+      const target = Number(action.value);
+      return (pos) => {
+        const v = pos.get(V); const p1 = pos.get(X); const p2 = pos.get(Y);
+        if (!v || !p1 || !p2 || !window.GeoCore) return false;
+        return Math.abs(window.GeoCore.angleDeg(v, p1, p2) - target) <= phaseCAngleTol();
+      };
+    }
+    return null;
+  }
+
+  function phaseCErrorSignature(result) {
+    const set = new Set();
+    ((result && result.errors) || []).forEach((e) => {
+      set.add((e.code || '') + '|' + ((e.refs || []).join(',')));
+    });
+    return set;
+  }
+
+  /* 试写候选后，检查“本批全部断言 + 历史约束（验证器不得出现新错误）” */
+  function phaseCTrialOk(predicates, baseline) {
+    const pos = computePositions();
+    for (const pred of predicates) {
+      if (pred && !pred(pos)) return false;
+    }
+    const now = phaseCErrorSignature(computeGeometryValidation());
+    for (const key of now) {
+      if (!baseline.has(key)) return false;
+    }
+    return true;
+  }
+
+  /* 对一条降级断言尝试反解；失败时给出候选级错误码 */
+  const PHASE_C_DEF_FIELDS = ['type', 'a', 'b', 'c', 'd', 'center', 'v', 'p', 'from',
+    'x', 'y', 't', 'theta', 'radius', 'angle', 'side', 'r', 'phi', 'h', 'k', 'sign', 'distance'];
+
+  function phaseCDefKey(p) {
+    if (!p) return 'missing';
+    return PHASE_C_DEF_FIELDS
+      .map((k) => (p[k] === undefined || p[k] === null ? '' : `${k}=${p[k]}`))
+      .join(',');
+  }
+
+  /* 依赖快照：只覆盖“这份计划真正用到的点及其约束”，
+   * 无关点的拖动/新条件不会让计划失效。 */
+  function phaseCPendingNames(assertion, pending) {
+    const info = (assertion && assertion.info) || {};
+    const action = info.action || {};
+    const names = new Set(pending && pending.point ? [pending.point] : []);
+    [info.vertex, info.anchor, actionName(action.a), actionName(action.b)].forEach((n) => {
+      if (n) names.add(n);
+    });
+    (info.targets || []).forEach((n) => { if (n) names.add(n); });
+    return [...names].sort();
+  }
+
+  function phaseCDepsKey(names, pos) {
+    const list = (names || []).slice().sort();
+    const segments = list.map((name) => {
+      const p = state.points.get(name);
+      const q = pos.get(name);
+      const coord = q ? `${Math.round(q.x * 1e9) / 1e9},${Math.round(q.y * 1e9) / 1e9}` : 'nopos';
+      return `P:${name}|${phaseCDefKey(p)}|${coord}`;
+    });
+    const nameSet = new Set(list);
+    const conds = state.conditions
+      .filter((c) => (conditionRefs(c) || []).some((n) => nameSet.has(n)))
+      .map((c) => `C:${c.id}|${c.kind}|${c.value === undefined ? '' : c.value}|${(c.a || '') + (c.v || '') + (c.b || '')}`)
+      .sort();
+    return segments.concat(conds).join(';');
+  }
+
+  function phaseCPendingDeps(assertion, pending, pos) {
+    const names = phaseCPendingNames(assertion, pending);
+    return { points: names, key: phaseCDepsKey(names, pos) };
+  }
+
+  function phaseCDepsDiff(row, currentKey) {
+    if (!row || !row.deps) return '缺少依赖快照';
+    if (row.deps.key === currentKey) return null;
+    const before = row.deps.key.split(';');
+    const after = currentKey.split(';');
+    const changed = new Set();
+    before.forEach((seg, i) => {
+      if (seg !== after[i]) {
+        const name = seg.startsWith('P:') ? seg.slice(2).split('|')[0] : '相关条件';
+        changed.add(name);
+      }
+    });
+    after.forEach((seg, i) => {
+      if (seg !== before[i]) {
+        const name = seg.startsWith('P:') ? seg.slice(2).split('|')[0] : '相关条件';
+        changed.add(name);
+      }
+    });
+    return [...changed].join('、') || '相关输入';
+  }
+
+  /* 手动点（fixed/free）没有单参数轨迹：用“最小位移投影”给出确定的调整方案 */
+  function phaseCManualProjection(p, assertion, pos) {
+    const info = assertion.info;
+    const action = info.action;
+    if (!action || !p) return null;
+    const P = pos.get(p.name);
+    if (!P) return null;
+    if (info.type === 'setDistance') {
+      const otherName = actionName(action.a) === p.name ? actionName(action.b) : actionName(action.a);
+      const Q = pos.get(otherName);
+      if (!Q) return null;
+      const d = phaseCDist(P, Q);
+      const L = Number(action.value);
+      if (d < PHASE_C_EPS || !(L > 0)) return null;
+      return { x: Q.x + ((P.x - Q.x) / d) * L, y: Q.y + ((P.y - Q.y) / d) * L };
+    }
+    if (info.type === 'setAngle') {
+      const V = pos.get(info.vertex);
+      const X = pos.get(info.anchor);
+      if (!V || !X) return null;
+      const r = phaseCDist(V, P);
+      if (r < PHASE_C_EPS) return null;
+      const base = Math.atan2(X.y - V.y, X.x - V.x);
+      const a = (Number(action.value) * Math.PI) / 180;
+      let best = null;
+      for (const t of [base + a, base - a]) {
+        const c = { x: V.x + r * Math.cos(t), y: V.y + r * Math.sin(t) };
+        const dd = phaseCDist(c, P);
+        if (!best || dd < best.dd) best = { c, dd };
+      }
+      return best ? best.c : null;
+    }
+    return null;
+  }
+
+  function phaseCSolveOne(assertion, pos, predicates, baseline, options) {
+    const opts = options || {};
+    const info = assertion.info;
+    const action = info.action;
+    if (!action) return { ok: false, code: 'E_NO_PARAM' };
+    const candidates = [];
+    if (info.type === 'setDistance') {
+      candidates.push({ name: info.targets[0], other: info.anchor, role: 'target' });
+    } else if (info.type === 'setAngle') {
+      candidates.push({ name: info.targets[0], other: info.anchor, role: 'target' });
+      if (info.anchor && info.anchor !== info.targets[0]) {
+        candidates.push({ name: info.anchor, other: info.targets[0], role: 'anchor' });
+      }
+      // 顶点候选只用于“给定角”（宽松语义），定角降级断言仍不允许动顶点
+      if (opts.allowVertex && info.vertex) {
+        candidates.push({ name: info.vertex, other: info.anchor, role: 'vertex' });
+      }
+    } else {
+      return { ok: false, code: 'E_UNSUPPORTED_ASSERTION' };
+    }
+    let sawParam = false;
+    let sawRaw = false;
+    let sawManual = false;
+    let pending = null;
+    for (const cand of candidates) {
+      const p = state.points.get(cand.name);
+      if (!p) continue;
+      // 手动点（用户手绘/给过坐标）不静默移动：先给“预计新坐标”，由用户确认
+      if (opts.guardManual && p.manual === true) {
+        sawManual = true;
+        if (!pending) {
+          const proj = phaseCManualProjection(p, assertion, pos);
+          if (proj) {
+            const backup = { x: p.x, y: p.y, exactX: p.exactX, exactY: p.exactY };
+            p.x = proj.x;
+            p.y = proj.y;
+            p.exactX = fmt(proj.x);
+            p.exactY = fmt(proj.y);
+            const ok = phaseCTrialOk(predicates, baseline);
+            p.x = backup.x;
+            p.y = backup.y;
+            if (backup.exactX === undefined) delete p.exactX; else p.exactX = backup.exactX;
+            if (backup.exactY === undefined) delete p.exactY; else p.exactY = backup.exactY;
+            if (ok) {
+              pending = {
+                point: p.name,
+                label: info.label,
+                from: { x: backup.x, y: backup.y },
+                to: { x: proj.x, y: proj.y },
+                delta: Math.hypot(proj.x - backup.x, proj.y - backup.y),
+                role: cand.role
+              };
+            }
+          }
+        }
+        continue;
+      }
+      const locus = phaseCLocus(p, pos);
+      if (!locus) continue;
+      sawParam = true;
+      const current = p[locus.param];
+      if (!Number.isFinite(current)) continue;
+      let raw = [];
+      if (info.type === 'setDistance') {
+        const other = pos.get(cand.other);
+        if (!other) continue;
+        raw = phaseCSolveLength(locus, other, Number(action.value));
+      } else if (cand.role === 'vertex') {
+        const X = pos.get(info.anchor);
+        const P = pos.get(info.targets[0]);
+        if (!X || !P) continue;
+        raw = phaseCVertexCandidates(locus, X, P, Number(action.value));
+      } else {
+        const V = pos.get(info.vertex);
+        const X = pos.get(cand.other);
+        if (!V || !X) continue;
+        raw = phaseCSolveAngle(locus, V, X, Number(action.value));
+      }
+      if (!raw.length) continue;
+      sawRaw = true;
+      const pick = phaseCPickNearest(locus, raw, current);
+      if (!pick) continue;
+      // 写入临时模型 → 重算 → 本批全部断言 + 历史约束通过才保留
+      const previous = p[locus.param];
+      p[locus.param] = pick.value;
+      const ok = phaseCTrialOk(predicates, baseline);
+      if (ok) {
+        return { ok: true, point: cand.name, param: locus.param, value: pick.value, from: previous, role: cand.role };
+      }
+      p[locus.param] = previous;
+    }
+    if (!sawParam && sawManual) return { ok: false, code: 'E_NEED_AUTH', pending };
+    if (!sawParam) return { ok: false, code: 'E_NO_PARAM' };
+    if (!sawRaw) return { ok: false, code: 'E_NO_SOLUTION' };
+    return { ok: false, code: 'E_GREEDY_EXHAUSTED' };
+  }
+
+  /* 给定角条件 → Phase C 的规范化定角断言（内容 ID 与定角同格式） */
+  function phaseDGivenAngleAssertion(cond) {
+    if (!cond || cond.kind !== 'givenAngle') return null;
+    const arms = [cond.a, cond.b].sort();
+    return {
+      role: 'downgrade',
+      info: {
+        type: 'setAngle',
+        id: `A:${cond.v}:${arms.join('')}:${canonNum(cond.value)}`,
+        vertex: cond.v,
+        anchor: arms[0],
+        targets: [arms[1]],
+        label: cond.label || `∠${cond.a}${cond.v}${cond.b}=${cond.value}°`,
+        action: { type: 'setAngle', a: arms[0], v: cond.v, b: arms[1], value: cond.value },
+        givenAngleId: cond.id,
+        lenient: true
+      }
+    };
+  }
+
+  /* 断言排序 + 逐条反解；宽松断言失败只记录，严格断言失败则整批回滚 */
+  function phaseCRun(plan, extraAssertions) {
+    const assertions = [];
+    for (const [, entry] of plan) {
+      if (entry && entry.role === 'downgrade') assertions.push(entry);
+    }
+    (extraAssertions || []).forEach((entry) => { if (entry) assertions.push(entry); });
+    assertions.sort((x, y) => {
+      const kx = (x.info && x.info.id) || '';
+      const ky = (y.info && y.info.id) || '';
+      if (kx !== ky) return kx < ky ? -1 : 1;
+      return 0;
+    });
+    const order = assertions.map((x) => (x.info && x.info.id) || '');
+    if (!assertions.length) return { ok: true, solved: [], unsolved: [], order, pendingAuth: [] };
+    const baseline = phaseCErrorSignature(computeGeometryValidation());
+    const solved = [];
+    const unsolved = [];
+    const pendingAuth = [];
+    const seenPending = new Set();
+    // 只有“严格断言”与“已满足的宽松断言”参与候选校验，避免不可解的已知角拖垮整体
+    const pos0 = computePositions();
+    const active = assertions
+      .filter((a) => {
+        if (!(a.info && a.info.lenient)) return true;
+        const pred = phaseCAssertionPredicate(a);
+        return pred ? pred(pos0) : true;
+      })
+      .map((a) => phaseCAssertionPredicate(a))
+      .filter(Boolean);
+    for (const assertion of assertions) {
+      const pos = computePositions();
+      const lenient = !!(assertion.info && assertion.info.lenient);
+      const res = phaseCSolveOne(assertion, pos, active, baseline, {
+        allowVertex: lenient,
+        guardManual: lenient
+      });
+      if (res.ok) {
+        const roleText = (res.role === 'vertex' ? '顶点' : res.role === 'anchor' ? '基准臂' : '目标点');
+        const afterPos = computePositions().get(res.point);
+        const beforePos = pos.get(res.point);
+        const moved = beforePos && afterPos
+          ? Math.hypot(afterPos.x - beforePos.x, afterPos.y - beforePos.y)
+          : 0;
+        solved.push({
+          label: assertion.info.label,
+          point: res.point,
+          param: res.param,
+          value: res.value,
+          from: res.from,
+          fromPos: beforePos ? { x: beforePos.x, y: beforePos.y } : null,
+          toPos: afterPos ? { x: afterPos.x, y: afterPos.y } : null,
+          delta: moved,
+          role: res.role || 'target',
+          reason: `为满足 ${assertion.info.label}，调整${roleText} ${res.point}`
+        });
+        const pred = phaseCAssertionPredicate(assertion);
+        if (pred) active.push(pred);
+        continue;
+      }
+      if (res.pending && !seenPending.has(res.pending.point)) {
+        seenPending.add(res.pending.point);
+        pendingAuth.push({ entry: res.pending, assertion });
+      }
+      if (lenient) {
+        unsolved.push({ label: assertion.info.label, code: res.code, severity: 'lenient' });
+        continue;
+      }
+      return { ok: false, code: res.code, solved, unsolved: [{ label: assertion.info.label, code: res.code, severity: 'strict' }], order, pendingAuth: [] };
+    }
+    // 计划定稿：用最终几何给每条待确认项绑定依赖快照
+    const posFinal = computePositions();
+    const pendingRows = pendingAuth.map((item) =>
+      Object.assign({}, item.entry, { deps: phaseCPendingDeps(item.assertion, item.entry, posFinal) }));
+    return { ok: true, solved, unsolved, order, pendingAuth: pendingRows };
+  }
+
   function actionSchemaContext() {
     return {
       points: new Map([...state.points].map(([name, p]) => [name, p.type])),
@@ -5741,15 +6782,145 @@
     const providedBefore = options.beforeSnapshot || null;
     const selectionBefore = state.selection;
     const hadPoints = state.points.size > 0;
+    // Phase A：先定权再执行；计划只取一次，预览与执行共用
+    const definitionPlan = resolveDefinitionPlan(list);
+    if (definitionPlan.errors.length) {
+      const errors = definitionPlan.errors;
+      lastActionBatch = {
+        label: options.label || '构造操作',
+        actions: list.filter(Boolean),
+        added: [],
+        errors: errors.slice(),
+        changed: false,
+        rolledBack: false,
+        executed: 0,
+        total: list.length,
+        definitionConflict: true,
+        at: Date.now()
+      };
+      return {
+        added: [],
+        errors: errors.slice(),
+        changed: false,
+        rolledBack: false,
+        executed: 0,
+        total: list.length,
+        needConfirm: false,
+        redefinePreview: [],
+        redefineBlockers: [],
+        definitionPlan: { bases: [], downgraded: [], duplicates: [] },
+        definitionConflict: true
+      };
+    }
+    const planEntries = [...definitionPlan.plan.entries()];
+    const definitionSummary = {
+      bases: planEntries.filter(([, e]) => e.role === 'base').map(([i, e]) => ({ index: i, id: e.info.id })),
+      downgraded: planEntries.filter(([, e]) => e.role === 'downgrade').map(([i, e]) => ({ index: i, label: e.info.label, target: e.info.targets[0] })),
+      duplicates: planEntries.filter(([, e]) => e.role === 'duplicate').map(([i, e]) => ({ index: i, label: e.info.label }))
+    };
+    const rejectedEntry = planEntries.find(([, e]) => e.role === 'reject');
+    if (rejectedEntry) {
+      const rejectError = {
+        index: rejectedEntry[0],
+        line: rejectedEntry[1].info.label,
+        error: rejectedEntry[1].message,
+        code: 'E_DOWNGRADE_UNSUPPORTED'
+      };
+      lastActionBatch = {
+        label: options.label || '构造操作',
+        actions: list.filter(Boolean),
+        added: [],
+        errors: [rejectError],
+        changed: false,
+        rolledBack: false,
+        executed: 0,
+        total: list.length,
+        definitionConflict: true,
+        at: Date.now()
+      };
+      return {
+        added: [],
+        errors: [rejectError],
+        changed: false,
+        rolledBack: false,
+        executed: 0,
+        total: list.length,
+        needConfirm: false,
+        redefinePreview: [],
+        redefineBlockers: [],
+        definitionPlan: definitionSummary,
+        downgraded: [],
+        phaseB: { order: [] }
+      };
+    }
+
+    const prevPlan = currentPhaseAPlan;
+    // 操作数归一：让 handler 的“第二个字母即目标点”与 Phase A 的规范化目标一致，
+    // 否则 AB=4 与 CB=5 会因为书写顺序不同而抢同一个点。
+    const execList = list.map((action, index) => {
+      const entry = definitionPlan.plan.get(index);
+      const info = entry && entry.info;
+      if (!info || (info.type !== 'setDistance' && info.type !== 'setAngle')) return action;
+      const target = info.targets[0];
+      const currentB = String(actionName(action.b) || '');
+      if (!target || currentB === target) return action;
+      // 目标点不在第二位 → 交换两端（|AB|=|BA|、∠ACB=∠BCA，数学含义不变）
+      return Object.assign({}, action, { a: actionName(action.b), b: target });
+    });
+    const planByAction = new WeakMap();
+    execList.forEach((action, index) => {
+      const entry = definitionPlan.plan.get(index);
+      if (entry && action && typeof action === 'object') planByAction.set(action, entry);
+    });
+    currentPhaseAPlan = planByAction;
+
+    // Phase B：按依赖拓扑排序；缺失父点 / 循环依赖在此直接否决
+    const phaseB = phaseBOrder(execList, planByAction);
+    if (phaseB.errors.length) {
+      currentPhaseAPlan = prevPlan;
+      lastActionBatch = {
+        label: options.label || '构造操作',
+        actions: list.filter(Boolean),
+        added: [],
+        errors: phaseB.errors.slice(),
+        changed: false,
+        rolledBack: false,
+        executed: 0,
+        total: list.length,
+        definitionConflict: true,
+        at: Date.now()
+      };
+      return {
+        added: [],
+        errors: phaseB.errors.slice(),
+        changed: false,
+        rolledBack: false,
+        executed: 0,
+        total: list.length,
+        needConfirm: false,
+        redefinePreview: [],
+        redefineBlockers: [],
+        definitionPlan: definitionSummary,
+        downgraded: [],
+        phaseB: { code: phaseB.code, order: [] }
+      };
+    }
+    const orderedList = phaseB.order.map((i) => execList[i]);
     const prevContext = actionBatchContext;
+    const prevRedefine = allowRedefineInBatch;
+    allowRedefineInBatch = !!options.allowRedefine;
     actionBatchContext = {
       label: options.label || '构造操作',
-      atomic
+      atomic,
+      allowRedefine: allowRedefineInBatch
     };
+    beginBatchSourceTracking();
 
     let outcome;
+    let redefinePlans = [];
+    let givenAngleIds = [];
     try {
-      outcome = actionEngine.execute(list, {
+      outcome = actionEngine.execute(orderedList, {
         atomic,
         context: actionSchemaContext(),
         snapshot: providedBefore ? () => providedBefore : takeSnapshot,
@@ -5758,8 +6929,105 @@
         }
       });
     } finally {
+      redefinePlans = batchRedefinePlans.slice();
+      givenAngleIds = batchGivenAngleIds.slice();
+      endBatchSourceTracking();
       actionBatchContext = prevContext;
+      allowRedefineInBatch = prevRedefine;
     }
+
+    // Phase B 自检：base 定义必须真的落地，否则整批回滚（防止静默空转）
+    let selfCheckError = null;
+    if (!outcome.preflight && (outcome.errors || []).length === 0) {
+      const reason = phaseBSelfCheck(orderedList, planByAction);
+      if (reason) {
+        const before = outcome.before || providedBefore;
+        if (before && window.GeoCore) window.GeoCore.restoreState(state, before);
+        selfCheckError = {
+          index: 0,
+          line: 'Phase B 自检',
+          error: `执行结果与定义不一致：${reason}`,
+          code: 'E_SELF_CHECK_FAILED'
+        };
+      }
+    }
+    if (selfCheckError) {
+      currentPhaseAPlan = prevPlan;
+      lastActionBatch = {
+        label: options.label || '构造操作',
+        actions: list.filter(Boolean),
+        added: [],
+        errors: [selfCheckError],
+        changed: false,
+        rolledBack: true,
+        executed: 0,
+        total: list.length,
+        at: Date.now()
+      };
+      validateGeometry();
+      refresh();
+      return {
+        added: [],
+        errors: [selfCheckError],
+        changed: false,
+        rolledBack: true,
+        executed: 0,
+        total: list.length,
+        needConfirm: false,
+        redefinePreview: [],
+        redefineBlockers: [],
+        definitionPlan: definitionSummary,
+        downgraded: [],
+        phaseB: { code: 'E_SELF_CHECK_FAILED', order: phaseB.order }
+      };
+    }
+
+    // 改写已有点被拒时，由调用方给出确认入口并整体重跑（保证清空、历史、自动保存语义不走样）
+    const confirmNeeded = !options.allowRedefine && (outcome.errors || [])
+      .some((e) => typeof e.error === 'string' && e.error.indexOf(REDEFINE_PREFIX) === 0);
+    // 原子批次会在第一个受保护点处中断，只收集到一条待改写计划。
+    // 这里在快照沙箱里用非原子方式再跑一遍，把所有待提交定义都收集齐，随后立刻回滚。
+    if (confirmNeeded) {
+      const probeBefore = takeSnapshot();
+      const prevAllow = allowRedefineInBatch;
+      const prevCtx = actionBatchContext;
+      allowRedefineInBatch = false;
+      actionBatchContext = {
+        label: options.label || '构造操作',
+        atomic: false,
+        allowRedefine: false,
+        probe: true
+      };
+      beginBatchSourceTracking();
+      try {
+        actionEngine.execute(orderedList, {
+          atomic: false,
+          context: actionSchemaContext(),
+          snapshot: () => probeBefore,
+          restore: (snapshot) => {
+            if (snapshot && window.GeoCore) window.GeoCore.restoreState(state, snapshot);
+          }
+        });
+        if (batchRedefinePlans.length >= redefinePlans.length) {
+          redefinePlans = batchRedefinePlans.slice();
+        }
+      } catch (err) {
+        /* 探测失败就沿用第一次收集到的计划 */
+      } finally {
+        if (window.GeoCore && probeBefore) window.GeoCore.restoreState(state, probeBefore);
+        endBatchSourceTracking();
+        actionBatchContext = prevCtx;
+        allowRedefineInBatch = prevAllow;
+        state.selection = selectionBefore;
+      }
+    }
+    currentPhaseAPlan = prevPlan;
+    const downgradedList = (outcome.results || [])
+      .filter((r) => r && r.downgraded)
+      .map((r) => r.downgraded);
+    const redefinePlan = confirmNeeded ? buildRedefinePreview(redefinePlans) : { rows: [], blockers: [] };
+    const redefinePreview = redefinePlan.rows;
+    const redefineBlockers = redefinePlan.blockers;
 
     if (outcome.preflight) {
       state.selection = selectionBefore;
@@ -5782,13 +7050,89 @@
         rolledBack: false,
         executed: 0,
         total: list.length,
-        preflight: true
+        preflight: true,
+        needConfirm: confirmNeeded,
+        redefinePreview,
+        redefineBlockers,
+        definitionPlan: definitionSummary,
+        downgraded: downgradedList,
+        phaseB: { order: phaseB.order }
       };
     }
 
     const added = outcome.added;
     const errors = outcome.errors;
     const before = outcome.before || providedBefore;
+
+    // Phase C：对降级为断言的条件做单参数闭式反解（只改自由参数，不改定义权）
+    // 任一断言失败 → 整批回滚（模型/条件/历史/验证状态一并恢复）
+    let phaseCResult = { ok: true, solved: [], unsolved: [], order: [] };
+    if (!outcome.preflight && (outcome.errors || []).length === 0) {
+      const givenAssertions = [];
+      if (givenAngleIds.length) {
+        const idSet = new Set(givenAngleIds);
+        state.conditions.forEach((c) => {
+          if (!idSet.has(c.id)) return;
+          const assertion = phaseDGivenAngleAssertion(c);
+          if (assertion) givenAssertions.push(assertion);
+        });
+      }
+      phaseCResult = phaseCRun(definitionPlan.plan, givenAssertions);
+      for (const item of phaseCResult.solved) {
+        const move = Number.isFinite(item.delta) && item.delta > 1e-9
+          ? `，位移 ${fmt(item.delta, 3)}`
+          : '';
+        added.push(`已满足断言：${item.label}（${item.reason}${move}）`);
+      }
+      for (const item of phaseCResult.unsolved) {
+        added.push(`已知条件未满足：${item.label}（${item.code}，图形已保留）`);
+      }
+    }
+    if (!phaseCResult.ok) {
+      if (before && window.GeoCore) window.GeoCore.restoreState(state, before);
+      currentPhaseAPlan = prevPlan;
+      const failLabel = phaseCResult.unsolved[0] ? phaseCResult.unsolved[0].label : '断言';
+      const reasonText = phaseCResult.code === 'E_NO_SOLUTION'
+        ? '按当前条件无解'
+        : (phaseCResult.code === 'E_GREEDY_EXHAUSTED'
+          ? '受其它断言或既有约束牵制，无法同时满足'
+          : '没有可调整的自由参数');
+      const pcError = {
+        index: 0,
+        line: '断言反解',
+        error: `断言未能满足：${failLabel}（${reasonText}）`,
+        code: phaseCResult.code
+      };
+      lastActionBatch = {
+        label: options.label || '构造操作',
+        actions: list.filter(Boolean),
+        added: [],
+        errors: [pcError],
+        changed: false,
+        rolledBack: true,
+        executed: 0,
+        total: list.length,
+        at: Date.now()
+      };
+      validateGeometry();
+      refresh();
+      return {
+        added: [],
+        errors: [pcError],
+        changed: false,
+        rolledBack: true,
+        executed: 0,
+        total: list.length,
+        needConfirm: false,
+        redefinePreview: [],
+        redefineBlockers: [],
+        definitionPlan: definitionSummary,
+        downgraded: downgradedList,
+        phaseC: phaseCResult,
+        pendingParamAuth: phaseCResult.pendingAuth || [],
+        phaseB: { order: phaseB.order }
+      };
+    }
     const after = takeSnapshot();
     const changed = before && after && !window.GeoCore.snapshotEqual(before, after);
     if (!changed && errors.length) state.selection = selectionBefore;
@@ -5837,7 +7181,15 @@
       changed: !!changed,
       rolledBack: !!outcome.rolledBack,
       executed: outcome.executed,
-      total: outcome.total
+      total: outcome.total,
+      needConfirm: confirmNeeded,
+      redefinePreview,
+      redefineBlockers,
+      definitionPlan: definitionSummary,
+      downgraded: downgradedList,
+      phaseC: phaseCResult,
+      pendingParamAuth: phaseCResult.pendingAuth || [],
+      phaseB: { order: phaseB.order }
     };
   }
 
@@ -5885,6 +7237,14 @@
       rolledBack: res.rolledBack,
       executed: res.executed,
       total: res.total,
+      needConfirm: !!res.needConfirm,
+      redefinePreview: res.redefinePreview || [],
+      redefineBlockers: res.redefineBlockers || [],
+      definitionPlan: res.definitionPlan || null,
+      downgraded: res.downgraded || [],
+      phaseC: res.phaseC || null,
+      pendingParamAuth: res.pendingParamAuth || [],
+      phaseB: res.phaseB || null,
       statements: parsed.statements || []
     };
   }
@@ -5923,6 +7283,7 @@
     if (!data) return false;
     if (data.snapshot && Array.isArray(data.snapshot.points)) {
       window.GeoCore.restoreState(state, data.snapshot);
+      adoptLegacyPointOrigins();
       if (data.document && data.document.metadata) {
         state.meta = Object.assign({}, state.meta, data.document.metadata);
       }
@@ -5983,6 +7344,7 @@
       label: '导入旧项目',
       atomic: true,
       recordHistory: false,
+      allowRedefine: true,
       beforeSnapshot: before,
       fitOnFirst: false
     });
@@ -6017,6 +7379,21 @@
     autosaveNow();
     toast('旧项目已迁移');
     return { ok: true, migrated: true, actions: compiled.actions.length };
+  }
+
+  /* 旧项目/旧快照里的定点可能没有坐标文本（exactX/exactY）。
+   * 这类点已无法区分"手绘"与"构造自动补点"，统一按手绘点补回坐标文本，
+   * 避免重新导入后失去保护；free 点本身已受保护，且拖动时会自动刷新坐标文本。 */
+  /* 旧项目/旧快照没有 manual 标记：按当时唯一的线索推断并补写标记。
+   * 有坐标文本（exactX/exactY）→ 用户手绘/显式给坐标；否则视为构造自动补出的定点。
+   * 只补标记，不再回填坐标文本——回填会把历史自动点伪装成手绘点。 */
+  function adoptLegacyPointOrigins() {
+    for (const p of state.points.values()) {
+      if (p.manual !== undefined) continue;
+      if (p.type === 'free') p.manual = true;
+      else if (p.type === 'fixed') p.manual = p.exactX !== undefined || p.exactY !== undefined;
+      else p.manual = false;
+    }
   }
 
   function loadProjectData(input) {
@@ -6057,6 +7434,7 @@
       if (doc.metadata && doc.metadata.name) state.meta.name = doc.metadata.name;
     }
     window.GeoCore.restoreState(state, snapshot);
+    adoptLegacyPointOrigins();
     if (practiceState) exitPractice(true);
     if (doc && doc.view) state.view = Object.assign({ cx: 0, cy: 0, scale: 70 }, doc.view);
     guideSession = null;
@@ -6384,6 +7762,7 @@
       const options = window.GeoGuide.stepOptions(step, session, getDocument());
       if (options.length) {
         control = `<select data-guide-key="${step.key}">` +
+          (value === '' ? '<option value="" disabled selected>请选择…</option>' : '') +
           options.map((o) => `<option value="${escapeHtml(o.value)}"${o.value === value ? ' selected' : ''}>${escapeHtml(o.label)}</option>`).join('') +
           '</select>';
       } else {
@@ -6397,6 +7776,7 @@
     } else if (step.type === 'select') {
       const options = window.GeoGuide.stepOptions(step, session, getDocument());
       control = `<select data-guide-key="${step.key}">` +
+        (value === '' ? '<option value="" disabled selected>请选择…</option>' : '') +
         options.map((o) => `<option value="${escapeHtml(o.value)}"${o.value === value ? ' selected' : ''}>${escapeHtml(o.label)}</option>`).join('') +
         '</select>';
     } else {
@@ -6509,26 +7889,30 @@
     toast('已取消引导构造');
   }
 
-  function guideFinish() {
-    if (!guideSession) return;
+  function guideFinish(allowRedefine, pendingSession) {
+    const session = pendingSession || guideSession;
+    if (!session) return;
     readGuideDom();
-    const built = window.GeoGuide.build(guideSession, getDocument());
+    const built = window.GeoGuide.build(session, getDocument());
     if (!built.ok) {
       const errEl = document.getElementById('guideError');
       if (errEl) errEl.textContent = built.error;
       return;
     }
     const res = executeActions(built.actions, {
-      label: `引导：${window.GeoGuide.getOperation(guideSession.operation).title}`,
-      atomic: true
+      label: `引导：${window.GeoGuide.getOperation(session.operation).title}`,
+      atomic: true,
+      allowRedefine: allowRedefine === true
     });
     if (res.errors.length) {
       const errEl = document.getElementById('guideError');
       if (errEl) errEl.textContent = res.errors.map((e) => e.error).join('；');
+      offerRedefine(res, errEl, () => guideFinish(true, session));
+      offerParamAuth(res, errEl);
       return;
     }
     toast('引导构造完成');
-    guideSession = null;
+    if (guideSession === session) guideSession = null;
     state.guidePick = null;
     els.stage.style.cursor = 'grab';
     renderGuideSession();
@@ -7241,7 +8625,8 @@
       executeText(task.setup, {
         label: `练习：${task.title}`,
         recordHistory: false,
-        fitOnFirst: false
+        fitOnFirst: false,
+        allowRedefine: true
       });
     });
     state.meta = { name: `练习：${task.title}`, createdAt: Date.now(), updatedAt: Date.now() };
@@ -7282,7 +8667,8 @@
       executeText(`${task.setup}\n${task.answer}`, {
         label: `显示答案：${task.title}`,
         recordHistory: false,
-        fitOnFirst: false
+        fitOnFirst: false,
+        allowRedefine: true
       });
     });
     practiceState.revealed = true;
@@ -7548,7 +8934,6 @@
 
     window.__geo = {
       state,
-      applyText,
       computePositions,
       buildAngleCandidates,
       buildEdges,

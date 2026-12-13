@@ -231,6 +231,19 @@ test('无法编译的命令给出明确错误而不是 legacy', () => {
     JSON.stringify(result.errors));
 });
 
+test('同心圆动点可用“（半径）”显式指定', () => {
+  const plain = GeoDSL.compileCommands(['动点 P 在圆 O 上'], emptyDoc());
+  assert(plain.errors.length === 0 && plain.actions[0].type === 'createDynamicPoint', JSON.stringify(plain.errors));
+  assert(plain.actions[0].radius === undefined, JSON.stringify(plain.actions[0]));
+
+  const scoped = GeoDSL.compileCommands(['动点 P 在圆 O (4) 上'], emptyDoc());
+  assert(scoped.errors.length === 0, JSON.stringify(scoped.errors));
+  assert(scoped.actions[0].radius === 4, JSON.stringify(scoped.actions[0]));
+
+  const bad = GeoDSL.compileCommands(['动点 P 在圆 O (0) 上'], emptyDoc());
+  assert(bad.errors.length === 1 && /大于 0/.test(bad.errors[0].error), JSON.stringify(bad.errors));
+});
+
 console.log('\n' + (failures.length ? `${failures.length} FAILURE(S)` : 'ALL PASS') + `  (${passed} passed)`);
 if (failures.length) {
   failures.forEach((f) => console.error(f.name + '\n' + (f.err && f.err.stack ? f.err.stack : f.err)));

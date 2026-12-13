@@ -163,6 +163,55 @@
     return { segments, lines, rays, polygons, circles };
   }
 
+  /* 计划中被引用、但既没有在计划里定义、也不在画布上的点。
+   * 这类点会在执行期被处理器的 ensurePoint 补到自动槽位，位置与题意无关，
+   * 正是「中位线这类多条件输入丢了一条构造」时画出错误图形的来源，必须在应用前拦住。 */
+  const DEFINITION_RULES = [
+    { re: /^(?:等腰直角三角形|等边三角形|正三角形|等腰三角形|直角三角形|三角形)([A-Z]{3})$/, pick: (m) => m[1].split('') },
+    { re: /^(?:长方形|正方形|平行四边形|菱形|直角梯形|等腰梯形|梯形)([A-Z]{4})$/, pick: (m) => m[1].split('') },
+    { re: /^中点([A-Z])[A-Z]{2}$/, pick: (m) => [m[1]] },
+    { re: /^垂足([A-Z])[A-Z]{3}$/, pick: (m) => [m[1]] },
+    { re: /^交点([A-Z])[A-Z]{4}$/, pick: (m) => [m[1]] },
+    { re: /^动点([A-Z])在/, pick: (m) => [m[1]] },
+    { re: /^圆([A-Z])(.+)$/, pick: (m) => [m[1]] }
+  ];
+
+  /* 同一线段在同一批次里出现多个不同定长：执行期会互相冲突，应用前先拦下 */
+  function findLengthConflicts(commands) {
+    const seen = new Map();
+    const conflicts = [];
+    for (const cmd of commands || []) {
+      const m = cmd.match(/^([A-Z])([A-Z])=([0-9√π./+\-]+)$/);
+      if (!m) continue;
+      const key = [m[1], m[2]].sort().join('');
+      const parsed = defaultParseNumber(m[3]);
+      const value = parsed.ok ? parsed.value : NaN;
+      if (!seen.has(key)) {
+        seen.set(key, { text: m[3], value });
+        continue;
+      }
+      const prev = seen.get(key);
+      if (!Number.isFinite(value) || !Number.isFinite(prev.value) || Math.abs(prev.value - value) > EPS) {
+        conflicts.push({ key, first: prev.text, second: m[3] });
+      }
+    }
+    return conflicts;
+  }
+
+  function findUndefinedPoints(commands, doc) {
+    const defined = new Set();
+    const referenced = new Set();
+    for (const cmd of commands || []) {
+      for (const rule of DEFINITION_RULES) {
+        const m = cmd.match(rule.re);
+        if (m) rule.pick(m).forEach((n) => defined.add(n));
+      }
+      for (const ch of cmd.match(/[A-Z]/g) || []) referenced.add(ch);
+    }
+    const existing = pointNames(doc);
+    return [...referenced].filter((n) => !defined.has(n) && !existing.has(n)).sort();
+  }
+
   function validateCommands(result, doc, options) {
     const env = Object.assign({ parseNumber: defaultParseNumber }, options || {});
     const errors = [];
@@ -318,6 +367,20 @@
           errors.push({ line: '弦与垂径', error: '弦长必须小于直径' });
         }
       } else if (result.kind === 'generic') {
+        for (const c of findLengthConflicts(result.commands)) {
+          errors.push({
+            line: '自然语言',
+            error: `线段 ${c.key} 同时给出两个不同长度 ${c.first} 与 ${c.second}（条件冲突），请只保留一个`
+          });
+        }
+        const missingPoints = findUndefinedPoints(result.commands, doc);
+        if (missingPoints.length) {
+          errors.push({
+            line: '自然语言',
+            error: `点 ${missingPoints.join('、')} 没有被任何构造定义（原文提到了，但计划里没有为它生成构造），` +
+              '不会自动补点。请补充它的构造（例如写成「三角形ABC」会一并定义 A、B、C，或先在画布上放点）。'
+          });
+        }
         const schema = resolveSchema();
         if (schema && typeof schema.validateBatch === 'function') {
           const batch = schema.validateBatch(actions, schemaContext(doc));
@@ -344,6 +407,8 @@
     validate,
     validateCommands,
     pointNames,
-    existingShapes
+    existingShapes,
+    findUndefinedPoints,
+    findLengthConflicts
   };
 });

@@ -25,7 +25,10 @@
   const REF_KEYS = ['a', 'b', 'c', 'd', 'center', 'v', 'p', 'from'];
   const PARAM_KEYS = [
     'x', 'y', 't', 'theta', 'radius', 'angle', 'side', 'r', 'phi',
-    'h', 'k', 'sign', 'distance', 'exactX', 'exactY'
+    'h', 'k', 'sign', 'distance', 'exactX', 'exactY',
+    // 点来源标记：true=用户手绘/显式建点，false/缺省=构造自动补点。随项目持久化，
+    // 避免仅凭 exactX 推断来源而在旧项目里把手绘点降级成自动点。
+    'manual'
   ];
 
   const CONSTRUCTION_KIND = {
@@ -742,11 +745,25 @@
     }
     const conditions = [];
     for (const c of doc.constraints || []) {
+      const refs = (c.refs || []).map(refName);
+      // given-angle 走显式分支（此前只靠 legacy 兜底，属隐式依赖）
+      if (c.type === 'given-angle' && refs.length >= 3) {
+        conditions.push({
+          id: String(c.objectId || c.id).replace(/^k:/, ''),
+          kind: 'givenAngle',
+          a: refs[0],
+          v: refs[1],
+          b: refs[2],
+          value: c.value,
+          label: c.label || null,
+          points: []
+        });
+        continue;
+      }
       if (c.legacy) {
         conditions.push(clonePlain(c.legacy));
         continue;
       }
-      const refs = (c.refs || []).map(refName);
       if (c.type === 'distance') {
         conditions.push({ id: String(c.objectId || c.id).replace(/^k:/, ''), kind: 'length', a: refs[0], b: refs[1], value: c.value, exact: c.exact, points: [refs[1]] });
       } else if (c.type === 'angle') {

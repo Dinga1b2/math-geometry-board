@@ -340,10 +340,15 @@
         { key: 'center', label: '所在圆', type: 'circle' }
       ],
       build(values) {
-        return [{ type: 'createDynamicPoint', name: values.name, mode: 'onCircle', center: values.center }];
+        const raw = String(values.center || '').split('|');
+        const data = { type: 'createDynamicPoint', name: values.name, mode: 'onCircle', center: raw[0] };
+        if (raw[1] !== undefined && raw[1] !== '') data.radius = Number(raw[1]);
+        return [data];
       },
       preview(values) {
-        return [`动点 ${values.name} 在圆 ${values.center} 上滑动`];
+        const raw = String(values.center || '').split('|');
+        const suffix = raw[1] !== undefined && raw[1] !== '' ? `（半径 ${raw[1]}）` : '';
+        return [`动点 ${values.name} 在圆 ${raw[0]}${suffix} 上滑动`];
       }
     },
     {
@@ -431,10 +436,32 @@
 
   const OP_MAP = new Map(OPERATIONS.map((op) => [op.id, op]));
 
+  // 选择类步骤：只有在候选唯一时才自动填入，多个候选必须由用户明确选择
+  const CHOICE_TYPES = ['point', 'segment', 'finiteSegment', 'lineLike', 'line', 'ray', 'circle', 'select'];
+
   function splitSegment(text) {
     const raw = String(text || '').replace(/[^A-Za-z]/g, '').toUpperCase();
     if (raw.length !== 2) return ['', ''];
     return [raw[0], raw[1]];
+  }
+
+  // 同一次引导里必须互不相同的成对步骤（选了一条线，另一条就不该再出现）
+  const MUTEX_PAIRS = {
+    intersection: ['line1', 'line2'],
+    parallel: ['line1', 'line2'],
+    perpendicular: ['line1', 'line2'],
+    equalLength: ['seg1', 'seg2']
+  };
+
+  function siblingOf(session, stepKey) {
+    const pair = MUTEX_PAIRS[session && session.operation];
+    if (!pair || pair.indexOf(stepKey) < 0) return null;
+    return pair[0] === stepKey ? pair[1] : pair[0];
+  }
+
+  function normalizedPair(text) {
+    const raw = String(text || '').replace(/[^A-Za-z]/g, '').toUpperCase();
+    return raw.length === 2 ? raw.split('').sort().join('') : raw;
   }
 
   function num(raw) {
@@ -493,12 +520,22 @@
   }
 
   function circlesOf(doc) {
-    return GeoCore.shapeObjects(doc || {})
-      .filter((s) => s.shapeType === 'circle')
-      .map((s) => {
-        const center = GeoCore.refName(s.refs.center);
-        return { value: center, label: `圆 ${center}` };
-      });
+    const list = GeoCore.shapeObjects(doc || []).filter((s) => s.shapeType === 'circle');
+    const counts = new Map();
+    for (const s of list) {
+      const center = GeoCore.refName(s.refs.center);
+      counts.set(center, (counts.get(center) || 0) + 1);
+    }
+    return list.map((s) => {
+      const center = GeoCore.refName(s.refs.center);
+      const r = (s.params && s.params.radius) || 0;
+      // 同心圆不唯一时把半径并入取值，迫使调用方明确指定，而不是默认取第一个
+      const ambiguous = (counts.get(center) || 0) > 1;
+      return {
+        value: ambiguous ? `${center}|${r}` : center,
+        label: ambiguous ? `圆 ${center}（半径 ${r}）` : `圆 ${center}`
+      };
+    });
   }
 
   const segmentsOf = finiteSegmentsOf;
@@ -527,19 +564,26 @@
       if (step.type === 'name') session.values[step.key] = suggestName(doc);
       else session.values[step.key] = '';
     }
-    // 选择类步骤自动给出第一个可用选项，减少空转
+    // 选择类步骤：唯一候选才自动填入；多个候选保持为空，避免用户没看清就构造到错误对象上
     for (const step of op.steps) {
-      if (step.type === 'point' || step.type === 'segment' || step.type === 'finiteSegment' ||
-        step.type === 'lineLike' || step.type === 'line' || step.type === 'ray' ||
-        step.type === 'circle' || step.type === 'select') {
-        const opts = stepOptions(step, session, doc);
-        if (opts.length) session.values[step.key] = opts[0].value;
-      }
+      if (CHOICE_TYPES.indexOf(step.type) < 0) continue;
+      const opts = stepOptions(step, session, doc);
+      if (opts.length === 1) session.values[step.key] = opts[0].value;
     }
     return session;
   }
 
   function stepOptions(step, session, doc) {
+    const base = baseOptions(step, session, doc);
+    const sibling = session ? siblingOf(session, step.key) : null;
+    if (!sibling) return base;
+    const taken = normalizedPair(session.values[sibling]);
+    if (!taken) return base;
+    // 已选对象从当前步骤的候选里排除，避免出现"可选但必然冲突"的选项
+    return base.filter((o) => normalizedPair(o.value) !== taken);
+  }
+
+  function baseOptions(step, session, doc) {
     if (step.type === 'point') {
       return pointsOf(doc).map((n) => ({ value: n, label: `点 ${n}` }));
     }
@@ -569,6 +613,11 @@
     if (!v) {
       if (step.optional) return null;
       return `请填写${step.label}`;
+    }
+    const sibling = siblingOf(session, step.key);
+    if (sibling) {
+      const taken = normalizedPair(session.values[sibling]);
+      if (taken && normalizedPair(v) === taken) return '两条线不能相同，请选择另一条';
     }
     if (step.type === 'name') {
       const name = v.toUpperCase();
@@ -680,6 +729,14 @@
   }
 
   function setValue(session, key, value) {
+    // 与已选对象重复时拒绝这次赋值，保留先前的有效选择
+    const sibling = siblingOf(session, key);
+    const mine = normalizedPair(value);
+    if (sibling && mine && normalizedPair(session.values[sibling]) === mine) {
+      session.values[key] = '';
+      session.errors[key] = '两条线不能相同，请选择另一条';
+      return;
+    }
     session.values[key] = value;
     delete session.errors[key];
   }
