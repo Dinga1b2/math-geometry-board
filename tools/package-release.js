@@ -4,12 +4,15 @@
  * 解压时被 unzip / 7-Zip / macOS 判定为异常（Windows 资源管理器能读，属于容错）。
  * 这里按 ZIP 规范用正斜杠写入，保证任意解压工具都能正确还原目录结构。
  *
- * 用法：node tools/package-release.js
+ * 用法：node tools/package-release.js [--allow-dirty]
+ * 默认要求工作树干净：发布包必须由已提交的源码生成，避免「包与源码不一致」。
+ * --allow-dirty 仅供本地临时验证，正式发布不得使用。
  */
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const crypto = require('crypto');
+const { spawnSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const VERSION = require(path.join(ROOT, 'package.json')).version;
@@ -57,6 +60,28 @@ function collect() {
   };
   walk(ROOT);
   return files;
+}
+
+/* 发布前守卫：工作树必须干净（仅看 git 可见的改动，忽略 release/ 等忽略项）
+ * 返回 true 表示可以继续打包。非 git 目录（例如用户解压后的副本）跳过检查并提示。 */
+function assertCleanTree(allowDirty) {
+  const res = spawnSync('git', ['status', '--porcelain'], { cwd: ROOT, encoding: 'utf8' });
+  if (res.error || res.status !== 0) {
+    console.log('提示：当前目录不是 git 工作树，跳过「工作树干净」检查。');
+    return true;
+  }
+  const dirty = String(res.stdout || '').trim();
+  if (!dirty) return true;
+  if (allowDirty) {
+    console.log('警告：工作树不干净，按 --allow-dirty 继续打包（不得用于正式发布）。');
+    return true;
+  }
+  const lines = dirty.split(/\r?\n/);
+  console.error('打包中止：工作树不干净，发布包必须由已提交的源码生成。');
+  lines.slice(0, 10).forEach((line) => console.error('  ' + line));
+  if (lines.length > 10) console.error('  …共 ' + lines.length + ' 项');
+  console.error('处理：先提交或还原这些改动；确需临时打包可加 --allow-dirty。');
+  return false;
 }
 
 function build() {
@@ -139,6 +164,10 @@ function build() {
   return { file: OUT_FILE, count: files.length, size: zipBuf.length, sha };
 }
 
-module.exports = { build };
+module.exports = { build, collect, assertCleanTree, VERSION, OUT_DIR, OUT_FILE };
 
-if (require.main === module) build();
+if (require.main === module) {
+  const allowDirty = process.argv.includes('--allow-dirty');
+  if (!assertCleanTree(allowDirty)) process.exit(1);
+  build();
+}

@@ -10,7 +10,8 @@
     "test:python": "node tests/verify-python.js",
     "test:dsl": "node tests/dsl-integration.test.js",
     "test:e2e": "node tests/e2e.test.js",
-    "package": "node tools/package-release.js"
+    "package": "node tools/package-release.js",
+    "verify:package": "node tools/verify-package.js"
   },
   "engines": {
     "node": ">=18"

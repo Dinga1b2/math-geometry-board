@@ -63,15 +63,19 @@ $env:PYTHON = "C:\Users\<用户名>\AppData\Local\Programs\Python\Python313\pyth
 
 ## 4. 发布包
 
-生成方式（在源目录执行）：
+生成与校验（在源目录执行，顺序固定：提交 → 打包 → 校验）：
 
 ```bash
-node tools/package-release.js
+npm run package          # 生成 ZIP 与 .sha256.txt（工作树不干净会直接中止）
+npm run verify:package   # 解压正式 ZIP，逐文件与工作树比对 SHA-256
 ```
 
 脚本只打包源码与文档（排除 `node_modules/`、`.git/`、`release/`），按 ZIP 规范用正斜杠写入条目路径，并同步输出 `release/nl2geometry-v2.0.0.sha256.txt`。
 
-包内文件清单（52 个，全部为源码与文档，不含 `node_modules`）：
+`package` 默认要求工作树干净：发布包必须由已提交的源码生成，避免「打包后又改源码」造成包与源码分叉（本地临时验证可用 `node tools/package-release.js --allow-dirty`，不得用于正式发布）。
+`verify:package` 以同一份文件清单为准，检出「包内缺失 / 包内多余 / 内容不一致 / 路径前缀不符 / 校验和文件不符」，任一命中即退出码 1。
+
+包内文件清单（53 个，全部为源码与文档，不含 `node_modules`）：
 
 ```text
 nl2geometry-v2.0.0/
@@ -90,7 +94,7 @@ nl2geometry-v2.0.0/
 │   ├── history/history.js
 │   └── storage/storage.js
 ├── tests/                     23 个文件（21 个测试套件 + env-check / run-all / run-unit / verify-python）
-├── tools/package-release.js   发布包生成脚本
+├── tools/                     发布链路：package-release（生成）、verify-package（校验）
 ├── package.json / package-lock.json
 ├── requirements.txt
 ├── TESTING.md
@@ -129,9 +133,9 @@ nl2geometry-v2.0.0/
 - 运行校验：以 `file://` 加载解压目录的 `index.html`，`window.GeoApp` 就绪，12 个全局模块无缺失，初始示例 4 个点载入；执行「点 D (2, 3) / 点 E (0, 3) / 线段 DE / 三角形 ADE」后为 6 点 4 图形，验证状态 `underconstrained`（示例本身含自由点，符合预期），控制台无错误。
 - 校验和文件：`release/nl2geometry-v2.0.0.sha256.txt`。
 
-本次（2026-12-13）随求解器增量重新生成：包内 52 个文件、293807 字节，
-SHA-256 `4cb9a65be35e9f71ca1204ca6421875bfa73e2adfa5b9d76ad646b3e34f0bc64`；
-`unzip -t` 无错误，解出目录引用资源 21 个全部命中。
+发布包的体积与 SHA-256 以 `release/nl2geometry-v2.0.0.sha256.txt` 为准（该文件不在包内，
+避免「包内文档描述自身哈希」的自指问题）；`npm run verify:package` 会比对包内每个文件与工作树的
+SHA-256，并对 ZIP 与校验和文件再做一次核对，全部一致才返回 0。
 
 ## 7. 架构（未变）
 
