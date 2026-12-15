@@ -15,7 +15,7 @@
 | `tests/verify-python.js` | 改用统一解析器，打印来源与实际可执行文件；缺失提示带安装命令 | 不再依赖 `python` 恰好指向正确解释器 |
 | `tests/core.test.js` | 同上；环境不就绪时明确失败并给出解释器路径 | 不允许把环境缺失伪装成通过 |
 | `tests/run-all.js` | 新增「Python 测试环境」阶段；环境缺失单独上报；失败优先于缺失 | 让「未执行」与「通过」在汇总里可区分 |
-| `package.json` | 新增 `test:env` 脚本与 `engines.node>=18` | 与测试链一致 |
+| `package.json` | 新增 `test:env` 脚本与 `engines.node>=20` | 与测试链一致；Node 基线见 §4 末尾 |
 | `tools/package-release.js`（新增） | 无依赖的发布包生成脚本，写入标准正斜杠路径的 zip，并输出 SHA-256 | `Compress-Archive` 在 PowerShell 5.1 下写入反斜杠路径，`unzip` / 7-Zip / macOS 会判定异常 |
 | `.gitignore` | 增加 `.venv/`、`release/`、`*.zip`、`__pycache__/` 等 | 本地环境与发布产物不入库 |
 | `TESTING.md` | 补充解释器选择顺序、环境缺失报告规则 | 让复现步骤与实现一致 |
@@ -85,7 +85,12 @@ SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) npm run package
 
 注意：ZIP 内的文件时间与真实文件修改时间无关；改文件 mtime 不会改变包内时间戳。
 
-包内文件清单（53 个，全部为源码与文档，不含 `node_modules`）：
+Node 基线：`engines.node` 为 `>=20`（`playwright-core@1.65.2` 自 2025 年起要求 Node >= 20），
+`.npmrc` 启用 `engine-strict=true`——低于该版本执行 `npm ci` 会直接报 `EBADENGINE` 并中止，
+不会出现「装了但运行期才发现不兼容」。`package-lock.json` 的根包记录同一份 `engines`，
+确保锁文件与 `package.json` 声明一致。
+
+包内文件清单（54 个，全部为源码与文档，不含 `node_modules`）：
 
 ```text
 nl2geometry-v2.0.0/
@@ -109,6 +114,7 @@ nl2geometry-v2.0.0/
 ├── requirements.txt
 ├── TESTING.md
 ├── DELIVERY.md
+├── .npmrc                      engine-strict=true（Node < 20 直接拒绝安装）
 └── .gitignore
 ```
 

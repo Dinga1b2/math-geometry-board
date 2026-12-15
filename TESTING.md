@@ -2,7 +2,7 @@
 
 ## 环境要求
 
-- Node.js 18 或更高版本。
+- Node.js **20 或更高版本**（`package.json` 的 `engines.node` 与 `.npmrc` 的 `engine-strict=true` 会在 `npm ci`/`npm install` 时强制检查，低于 20 直接报 `EBADENGINE` 拒绝安装）。
 - Microsoft Edge（Windows 默认安装即可）。
 - Python 3.9+ 与 matplotlib（用于独立运行生成的绘图程序）。
 - 不需要构建工具，页面通过 `file://` 直接运行。
