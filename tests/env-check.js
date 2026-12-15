@@ -192,7 +192,9 @@ function collect() {
 function resolve() {
   const info = collect();
   if (info.status !== 'ready') {
-    throw new Error(buildFailureMessage(info));
+    const err = new Error(buildFailureMessage(info));
+    err.status = info.status;
+    throw err;
   }
   return {
     exe: info.chosen.exe,
@@ -231,6 +233,12 @@ function buildFailureMessage(info) {
   lines.push('  2) 或指定已具备依赖的解释器：' + PYTHON_HINT);
   return lines.join('\n');
 }
+
+const ENV_SKIP_CODES = {
+  'missing-interpreter': 'PY_NO_INTERPRETER',
+  'missing-dependency': 'PY_NO_MATPLOTLIB',
+  'unsupported-version': 'PY_TOO_OLD'
+};
 
 function describeStatus(status) {
   return {
@@ -272,6 +280,7 @@ function printReport() {
   console.log('');
   console.log('结论：' + describeStatus(info.status));
   console.log(buildFailureMessage(info));
+  console.log('SKIP_CODE: ' + ENV_SKIP_CODES[info.status]);
   return 2;
 }
 

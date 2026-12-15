@@ -77,6 +77,31 @@ npm run test:e2e    # 浏览器 E2E
 - 任何跳过 / 环境缺失都不计为通过：`npm test` 检测到时以退出码 `2` 结束；真实失败以退出码 `1` 结束，且失败优先于缺失上报。
 - 单元测试不会因为环境缺失而自动通过：`core.test.js` 的独立运行用例在环境不就绪时明确失败并给出解释器路径与安装方式。
 
+### 汇总如何说明缺失原因
+
+`tests/run-all.js` 汇总时不再只写「环境缺失」，而是逐项给出**缺什么**与**怎么修**，例如：
+
+```text
+DSL 集成：missing（开发依赖 playwright-core 未安装）— 修复：在项目根目录执行 npm ci（需要 Node >= 20）
+浏览器 E2E：missing（未找到可用的 Microsoft Edge）— 修复：安装 Microsoft Edge；或设置 EDGE_PATH 指向 msedge.exe
+```
+
+识别方式：子脚本在跳过时除人类可读的 `SKIP ...` 行外，还会输出一行 `SKIP_CODE: <代码>`；
+`run-all.js` 按代码归类，代码缺失时退回解析 `SKIP` 文本，仍无法识别则标记 `UNKNOWN` 并保留原始输出。
+
+| 代码 | 含义 | 修复 |
+|---|---|---|
+| `NO_PLAYWRIGHT` | 未安装 `playwright-core` | `npm ci` |
+| `NO_EDGE` | 找不到 Microsoft Edge | 安装 Edge，或 `EDGE_PATH=<msedge.exe>` |
+| `PY_NO_INTERPRETER` | 找不到 Python 3.9+ | 安装 Python，或 `PYTHON=<python.exe>` |
+| `PY_NO_MATPLOTLIB` | 解释器缺 matplotlib | `pip install -r requirements.txt` |
+| `PY_TOO_OLD` | Python 低于 3.9 | 升级或指定 `PYTHON` |
+| `PY_NOT_EXECUTABLE` | `PYTHON` 指向的文件无法执行 | 检查 `PYTHON` 路径 |
+| `UNKNOWN` | 退出码 2 但无已知原因 | 查看该阶段输出，必要时补 `SKIP_CODE` |
+
+`EDGE_PATH` 与 `PYTHON` 一样具有权威性：**显式设置后只使用该路径**，路径写错不会回退到系统默认位置，
+而是直接报 `NO_EDGE`。未设置时才会探测默认安装路径。
+
 
 ## 测试范围
 

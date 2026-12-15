@@ -15,6 +15,7 @@ try {
 } catch (err) {
   console.log('Python 独立运行诊断');
   console.log('环境缺失：' + (err && err.message ? err.message : err));
+  console.log('SKIP_CODE: ' + pythonEnvCode(err));
   process.exit(2);
 }
 
@@ -28,9 +29,23 @@ function fail(message, detail) {
   process.exit(1);
 }
 
-function skip(message) {
+function skip(message, code) {
   console.log('SKIP ' + message);
+  console.log('SKIP_CODE: ' + (code || 'PY_ENV'));
   process.exit(2);
+}
+
+/* 把 env-check 的报错归类成机器可读的缺失原因 */
+function pythonEnvCode(err) {
+  const status = err && err.status;
+  if (status === 'missing-dependency') return 'PY_NO_MATPLOTLIB';
+  if (status === 'unsupported-version') return 'PY_TOO_OLD';
+  if (status === 'missing-interpreter') return 'PY_NO_INTERPRETER';
+  // 无 status 时退回文本启发式（消息里可能混有其它探测项的 matplotlib 字样，故放最后）
+  const msg = String((err && err.message) || '');
+  if (/缺少 matplotlib|缺少依赖/.test(msg)) return 'PY_NO_MATPLOTLIB';
+  if (/版本低于/.test(msg)) return 'PY_TOO_OLD';
+  return 'PY_NO_INTERPRETER';
 }
 
 function sampleDocument() {
@@ -74,14 +89,14 @@ if (PYTHON.args.length) console.log('实际可执行文件：' + (PYTHON.executa
 
 const version = run(['--version']);
 if (version.error && version.error.code === 'ENOENT') {
-  skip('所选 Python 解释器已不可执行（' + PYTHON.exe + '），请重新设置 PYTHON 环境变量。');
+  skip('所选 Python 解释器已不可执行（' + PYTHON.exe + '），请重新设置 PYTHON 环境变量。', 'PY_NOT_EXECUTABLE');
 }
 console.log('版本：' + String(version.stdout || version.stderr || '').trim());
 
 const matplotlibProbe = run(['-c', 'import matplotlib; print(matplotlib.__version__)']);
 if (matplotlibProbe.status !== 0) {
   if (/No module named 'matplotlib'/.test(matplotlibProbe.stderr || '')) {
-    skip('所选解释器缺少 matplotlib。安装：pip install -r requirements.txt，或用 PYTHON 指向已具备依赖的解释器。');
+    skip('所选解释器缺少 matplotlib。安装：pip install -r requirements.txt，或用 PYTHON 指向已具备依赖的解释器。', 'PY_NO_MATPLOTLIB');
   }
   fail('Matplotlib 环境检查失败', matplotlibProbe.stderr);
 }
@@ -137,7 +152,7 @@ console.log('运行后端：Agg（无界面，仅生成图像）');
 
 if (execute.status !== 0) {
   if (/ModuleNotFoundError: No module named 'matplotlib'/.test(execute.stderr || '')) {
-    skip('所选解释器无法导入 matplotlib，无法执行绘图。安装：pip install -r requirements.txt。');
+    skip('所选解释器无法导入 matplotlib，无法执行绘图。安装：pip install -r requirements.txt。', 'PY_NO_MATPLOTLIB');
   }
   console.log('错误归类：' + classifyPythonFailure(execute.stderr || execute.stdout));
   fail('Python 独立运行失败', execute.stderr || execute.stdout);

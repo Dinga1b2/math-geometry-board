@@ -9,16 +9,19 @@ try {
 } catch (err) {
   console.log('SKIP 未安装 playwright-core，跳过浏览器 E2E。');
   console.log('     请执行 npm install，或设置 NODE_PATH 后重试。');
+  console.log('SKIP_CODE: NO_PLAYWRIGHT');
   process.exit(2);
 }
 
 const ROOT = path.resolve(__dirname, '..');
 const FILE = path.join(ROOT, 'index.html');
-const EDGE_CANDIDATES = [
-  process.env.EDGE_PATH,
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
-].filter(Boolean);
+// EDGE_PATH 显式指定时具有权威性（与 PYTHON 一致）：写错即报缺失，不回退到默认路径
+const EDGE_CANDIDATES = process.env.EDGE_PATH
+  ? [process.env.EDGE_PATH]
+  : [
+      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+      'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
+    ];
 const EDGE = EDGE_CANDIDATES.find((p) => fs.existsSync(p));
 
 let passed = 0;
@@ -41,6 +44,7 @@ function assert(cond, message) {
 (async () => {
   if (!EDGE) {
     console.log('SKIP 未找到 Microsoft Edge，可设置 EDGE_PATH 后重试。');
+    console.log('SKIP_CODE: NO_EDGE');
     process.exit(2);
   }
   const browser = await chromium.launch({ executablePath: EDGE, headless: true });
