@@ -75,6 +75,16 @@ npm run verify:package   # 解压正式 ZIP，逐文件与工作树比对 SHA-25
 `package` 默认要求工作树干净：发布包必须由已提交的源码生成，避免「打包后又改源码」造成包与源码分叉（本地临时验证可用 `node tools/package-release.js --allow-dirty`，不得用于正式发布）。
 `verify:package` 以同一份文件清单为准，检出「包内缺失 / 包内多余 / 内容不一致 / 路径前缀不符 / 校验和文件不符」，任一命中即退出码 1。
 
+可复现构建：ZIP 条目按码位序排列，条目时间统一取 `SOURCE_DATE_EPOCH`（UTC；未设置时为固定值 `1980-01-01T00:00:00Z`），
+压缩参数（level/memLevel/strategy/windowBits）显式固定，不写入额外字段与注释。因此同一份源码即使改变文件 mtime、
+时区或 LANG，重新打包仍得到相同的 SHA-256。需要以提交时间作为条目时间时：
+
+```bash
+SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) npm run package
+```
+
+注意：ZIP 内的文件时间与真实文件修改时间无关；改文件 mtime 不会改变包内时间戳。
+
 包内文件清单（53 个，全部为源码与文档，不含 `node_modules`）：
 
 ```text
