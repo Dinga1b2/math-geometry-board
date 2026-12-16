@@ -15,6 +15,11 @@ npm install
 
 只安装 `playwright-core` 一个开发依赖；浏览器复用本机 Microsoft Edge，不额外下载 Chromium。
 
+依赖来源固定为官方 registry：项目根目录的 `.npmrc` 写明 `registry=https://registry.npmjs.org/`，
+`package-lock.json` 的 `resolved` 也指向该域名，不受本机用户级镜像配置影响；
+如确实需要走镜像，请显式覆盖（例如 `npm ci --registry=https://registry.npmmirror.com/`），
+不要修改仓库内的 `.npmrc` 或 lock 文件。
+
 如果 Edge 不在默认路径，可设置：
 
 ```powershell
