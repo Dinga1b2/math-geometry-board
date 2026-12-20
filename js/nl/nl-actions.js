@@ -311,6 +311,18 @@
         const parsed = env.parseNumber(m[4]);
         if (!parsed.ok) fail(cmd, `角度 ${m[4]}：${parsed.error}`);
         else if (!(parsed.value > 0) || parsed.value >= 180) fail(cmd, '角度必须在 0° 到 180° 之间');
+      } else if ((m = cmd.match(/^已知∠([A-Z])([A-Z])([A-Z])=([^°]+)°?$/))) {
+        addPoints(m[1], m[2], m[3]);
+        const parsed = env.parseNumber(m[4]);
+        if (!parsed.ok) fail(cmd, `角度 ${m[4]}：${parsed.error}`);
+        else if (!(parsed.value > 0) || parsed.value >= 180) fail(cmd, '角度必须在 0° 到 180° 之间');
+      } else if ((m = cmd.match(/^构造∠([A-Z])([A-Z])([A-Z])=([^°]+)°?$/))) {
+        addPoints(m[1], m[2], m[3]);
+        const parsed = env.parseNumber(m[4]);
+        if (!parsed.ok) fail(cmd, `角度 ${m[4]}：${parsed.error}`);
+        else if (!(parsed.value > 0) || parsed.value >= 180) fail(cmd, '角度必须在 0° 到 180° 之间');
+      } else if ((m = cmd.match(/^显示角∠([A-Z])([A-Z])([A-Z])$/))) {
+        addPoints(m[1], m[2], m[3]);
       } else if ((m = cmd.match(/^弧([A-Z])([A-Z])=弧([A-Z])([A-Z])$/))) {
         addPoints(m[1], m[2], m[3], m[4]);
         if (new Set([m[1], m[2], m[3], m[4]]).size !== 4) fail(cmd, '等弧条件需要四个不同的点');

@@ -244,6 +244,38 @@ test('同心圆动点可用“（半径）”显式指定', () => {
   assert(bad.errors.length === 1 && /大于 0/.test(bad.errors[0].error), JSON.stringify(bad.errors));
 });
 
+test('角度三语义：NL 与 DSL 对显式写法产出相同 Action', () => {
+  const parser = GeoNL.create();
+  const cases = [
+    ['已知∠ABC=60°', 'assertAngle'],
+    ['构造∠ABC=60°', 'setAngle'],
+    ['显示角∠ABC', 'showAngle']
+  ];
+  const sig = (a) => ({
+    type: a.type, a: a.a, v: a.v, b: a.b,
+    value: a.value === undefined ? null : a.value,
+    autoPoints: a.autoPoints || null,
+    noAutoPoints: a.noAutoPoints === true
+  });
+  for (const [text, type] of cases) {
+    const dsl = GeoDSL.compileCommands([text], emptyDoc());
+    assert(dsl.errors.length === 0, text + ' DSL：' + JSON.stringify(dsl.errors));
+    const nl = parser.parse(text);
+    const converted = GeoNLActions.toActions(nl, { doc: emptyDoc() });
+    assert(converted.errors.length === 0, text + ' NL：' + JSON.stringify(converted.errors));
+    assert(dsl.actions.length === 1 && dsl.actions[0].type === type, text + '：' + JSON.stringify(dsl.actions));
+    assert(JSON.stringify(dsl.actions.map(sig)) === JSON.stringify(converted.actions.map(sig)),
+      text + ' NL/DSL 不一致：' + JSON.stringify({ dsl: dsl.actions.map(sig), nl: converted.actions.map(sig) }));
+  }
+  // 显式断言/构造都不自动补顶点；显示角沿用既有自动补点
+  const missing = GeoDSL.compileCommands(['已知∠ABC=60°', '构造∠ABC=60°'], emptyDoc());
+  assert(missing.errors.length === 0 && missing.actions.every((a) => !a.autoPoints),
+    JSON.stringify(missing.actions));
+  // 既有兼容写法保持独立
+  const legacy = GeoDSL.compileCommands(['已知角∠ABC=60°', '∠ABC=60°'], emptyDoc());
+  assert(legacy.actions.map((a) => a.type).join(',') === 'setGivenAngle,setAngle', JSON.stringify(legacy.actions));
+});
+
 console.log('\n' + (failures.length ? `${failures.length} FAILURE(S)` : 'ALL PASS') + `  (${passed} passed)`);
 if (failures.length) {
   failures.forEach((f) => console.error(f.name + '\n' + (f.err && f.err.stack ? f.err.stack : f.err)));

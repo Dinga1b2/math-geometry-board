@@ -127,5 +127,16 @@ test('单个 Action 校验暴露具体参数错误', () => {
   assert(Schema.validate({ type: 'createPoint', name: 'C', x: 0, y: 0 }, context()).ok);
 });
 
+test('角度断言要求三个已有点且不自动补点', () => {
+  let res = Schema.validateBatch([{ type: 'assertAngle', a: 'A', v: 'O', b: 'B', value: 60 }], context());
+  assert(res.ok, messages(res));
+  res = Schema.validateBatch([{ type: 'assertAngle', a: 'A', v: 'O', b: 'C', value: 60 }], context());
+  assert(!res.ok && /角度断言中的点 C 不存在/.test(messages(res)), messages(res));
+  res = Schema.validateBatch([{ type: 'assertAngle', a: 'A', v: 'O', b: 'B', value: 180 }], context());
+  assert(!res.ok && /0° 到 180°/.test(messages(res)), messages(res));
+  res = Schema.validateBatch([{ type: 'assertAngle', a: 'A', v: 'A', b: 'B', value: 60 }], context());
+  assert(!res.ok && /三个不同的点/.test(messages(res)), messages(res));
+});
+
 console.log(failures.length ? '\n' + failures.length + ' FAILURE(S)' : '\nALL PASS  (' + passed + ' passed)');
 if (failures.length) process.exit(1);

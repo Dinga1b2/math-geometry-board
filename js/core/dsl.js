@@ -242,6 +242,7 @@
   /* 以下中文命令直接编译为显式 Action，不再进入旧式命令兼容层 */
   const NO_AUTO_POINTS = new Set([
     'setEqualArcs', 'createBisectorPoint', 'addRelation', 'showLength',
+    'assertAngle',
     'setColor', 'movePoint', 'deletePoint', 'deleteShape',
     'deleteCondition', 'deleteConditionByKey', 'clear', 'legacy'
   ]);
@@ -274,6 +275,7 @@
         break;
       case 'setAngle':
       case 'setGivenAngle':
+      case 'assertAngle':
       case 'showAngle':
         push(action.a);
         push(action.v);
@@ -323,7 +325,7 @@
   }
 
   function attachAutoPoints(action, ctx) {
-    if (!action || !ctx || NO_AUTO_POINTS.has(action.type)) return action;
+    if (!action || !ctx || action.noAutoPoints === true || NO_AUTO_POINTS.has(action.type)) return action;
     const missing = referencedPointNames(action).filter((name) => !ctx.points.has(name));
     if (missing.length) action.autoPoints = [...new Set(missing)];
     return action;
@@ -472,12 +474,29 @@
       return act('createCircle', { center, radius: parsed.value, exact: parsed.exact });
     }
 
+    if ((m = s.match(/^(?:显示角?|标注)∠?([A-Za-z])([A-Za-z])([A-Za-z])$/))) {
+      const names = [m[1], m[2], m[3]].map((n) => n.toUpperCase());
+      if (new Set(names).size !== 3) throw new DslError('角需要三个不同的点', null);
+      return act('showAngle', { a: names[0], v: names[1], b: names[2] });
+    }
+
     if ((m = s.match(/^(?:角|角度)([A-Za-z])([A-Za-z])([A-Za-z])$/))) {
       const names = [m[1], m[2], m[3]].map((n) => n.toUpperCase());
       if (new Set(names).size !== 3) throw new DslError('角需要三个不同的点', null);
       return act('showAngle', { a: names[0], v: names[1], b: names[2] });
     }
 
+    // 已知∠：严格角度断言（仅校验现有图形，不移动点，也不自动补点）
+    if ((m = s.match(/^已知∠([A-Za-z])([A-Za-z])([A-Za-z])=(.+?)°?$/))) {
+      return angleAction(m, 'assertAngle', act);
+    }
+    // 构造∠：角度构造约束（与 ∠ABC=60° / 角度 ABC 60 同义）；显式构造要求顶点已存在，不自动补点
+    if ((m = s.match(/^构造∠([A-Za-z])([A-Za-z])([A-Za-z])=(.+?)°?$/))) {
+      const action = angleAction(m, 'setAngle', act);
+      delete action.autoPoints;
+      action.noAutoPoints = true;
+      return action;
+    }
     if ((m = s.match(/^已知角∠([A-Za-z])([A-Za-z])([A-Za-z])=(.+?)°?$/))) {
       return angleAction(m, 'setGivenAngle', act);
     }
@@ -553,6 +572,17 @@
       return makeAction('setEqualArcs', {
         a: names[0], b: names[1], c: names[2], d: names[3]
       }, null, lineNo);
+    }
+    if ((m = compact.match(/^已知∠([A-Za-z])([A-Za-z])([A-Za-z])=(.+?)°?$/))) {
+      return angleAction(m, 'assertAngle', (type, data) =>
+        makeAction(type, data, null, lineNo));
+    }
+    if ((m = compact.match(/^构造∠([A-Za-z])([A-Za-z])([A-Za-z])=(.+?)°?$/))) {
+      return angleAction(m, 'setAngle', (type, data) => {
+        const action = makeAction(type, data, null, lineNo);
+        action.noAutoPoints = true;
+        return action;
+      });
     }
     if ((m = compact.match(/^已知角∠([A-Za-z])([A-Za-z])([A-Za-z])=(.+?)°?$/))) {
       return angleAction(m, 'setGivenAngle', (type, data) =>

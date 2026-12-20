@@ -350,6 +350,22 @@
         return { ok: true };
       }
 
+      case 'assertAngle': {
+        for (const field of ['a', 'v', 'b']) {
+          err = requireName(action, field);
+          if (err) return { ok: false, error: err };
+        }
+        if (new Set([action.a, action.v, action.b].map(upper)).size !== 3) {
+          return { ok: false, error: '角度断言需要三个不同的点' };
+        }
+        if (!finite(action.value) || action.value <= 0 || action.value >= 180) {
+          return { ok: false, error: '角度断言必须在 0° 到 180° 之间' };
+        }
+        err = requirePoints(ctx, [action.a, action.v, action.b], strict, '角度断言');
+        if (err) return { ok: false, error: err };
+        return { ok: true };
+      }
+
       case 'setEqualSegments':
       case 'setEqualArcs': {
         const names = [action.a, action.b, action.c, action.d];

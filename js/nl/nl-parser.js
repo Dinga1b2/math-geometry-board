@@ -176,6 +176,15 @@
       addCondition(conditions, 'distance', `${m[1]}${m[2]} = ${m[3]}`, { value: m[3] });
       addPointObject(objects, m[1]);
       addPointObject(objects, m[2]);
+    } else if ((m = cmd.match(/^已知∠([A-Z])([A-Z])([A-Z])=(.+)$/))) {
+      addCondition(conditions, 'angle-assertion', `已知 ∠${m[1]}${m[2]}${m[3]} = ${m[4]}（仅校验现有图形）`);
+      [m[1], m[2], m[3]].forEach((n) => addPointObject(objects, n));
+    } else if ((m = cmd.match(/^构造∠([A-Z])([A-Z])([A-Z])=(.+)$/))) {
+      addCondition(conditions, 'angle', `∠${m[1]}${m[2]}${m[3]} = ${m[4]}（构造约束）`);
+      [m[1], m[2], m[3]].forEach((n) => addPointObject(objects, n));
+    } else if ((m = cmd.match(/^显示角∠([A-Z])([A-Z])([A-Z])$/))) {
+      addCondition(conditions, 'display-angle', `显示 ∠${m[1]}${m[2]}${m[3]}（仅显示，不生成约束）`);
+      [m[1], m[2], m[3]].forEach((n) => addPointObject(objects, n));
     } else if ((m = cmd.match(/^已知角∠([A-Z])([A-Z])([A-Z])=(.+)$/))) {
       addCondition(conditions, 'angle', `∠${m[1]}${m[2]}${m[3]} = ${m[4]}`);
       [m[1], m[2], m[3]].forEach((n) => addPointObject(objects, n));
@@ -669,10 +678,22 @@
         mark(m);
         if (!absorbed.has(m[0])) out.push(`${m[1]}=${m[2]}`);
       }
+      // 自由绘制/测量角：只显示，不生成角度条件
+      const showRe = /(?:显示角?|标注|测量)∠?([A-Z])([A-Z])([A-Z])(?![A-Z0-9=])/g;
+      while ((m = showRe.exec(clause))) {
+        mark(m);
+        out.push(`显示角∠${m[1]}${m[2]}${m[3]}`);
+      }
+      // 角度语义按前缀区分：已知∠=严格断言；构造/作/画∠=构造约束；其余保持既有已知角识别
       const angRe = /∠([A-Z])([A-Z])([A-Z])=([0-9.]+)°?/g;
       while ((m = angRe.exec(clause))) {
         mark(m);
-        out.push(`已知角∠${m[1]}${m[2]}${m[3]}=${m[4]}°`);
+        const before = clause.slice(0, m.index);
+        const angle = `∠${m[1]}${m[2]}${m[3]}=${m[4]}°`;
+        if (/已知角/.test(before)) out.push(`已知角${angle}`);
+        else if (/已知/.test(before)) out.push(`已知${angle}`);
+        else if (/构造|作|画/.test(before)) out.push(`构造${angle}`);
+        else out.push(`已知角${angle}`);
       }
       return out;
     }

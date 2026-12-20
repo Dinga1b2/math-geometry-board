@@ -5616,6 +5616,39 @@
       return { message: `已知角：∠${a}${v}${b}=${exact}°${createdNote(created)}` };
     },
 
+    // 严格角度断言：只校验现有图形是否满足，不移动、不创建任何点
+    assertAngle(action) {
+      const a = actionName(action.a);
+      const v = actionName(action.v);
+      const b = actionName(action.b);
+      if (a === v || v === b || a === b) return { error: '角度断言需要三个不同的点' };
+      if (!(action.value > 0) || action.value >= 180) {
+        return { error: '角度断言必须在 0° 到 180° 之间' };
+      }
+      const exact = action.exact !== undefined && action.exact !== null ? action.exact : fmt(action.value);
+      const missing = [a, v, b].filter((n) => !state.points.has(n));
+      if (missing.length) {
+        return { error: `角度断言需要已有点 ${missing.join('、')}，不会自动创建顶点` };
+      }
+      const pos = computePositions();
+      const A = pos.get(a);
+      const V = pos.get(v);
+      const B = pos.get(b);
+      if (!A || !V || !B) return { error: '点坐标暂时无法确定，无法验证已知角断言' };
+      const deg = angleDeg(V, A, B);
+      if (Math.abs(deg - action.value) > phaseCAngleTol()) {
+        return {
+          error: `现有图形不满足 ∠${a}${v}${b}=${exact}°（当前 ${fmt(deg, 2)}°）；` +
+            `已知角仅作断言校验，不会移动点坐标，如需构造该角请改用「构造∠${a}${v}${b}=${exact}°」`
+        };
+      }
+      addConditionRecord({
+        kind: 'givenAngle', v, a, b, value: action.value,
+        label: `已知∠${a}${v}${b}=${exact}°`, points: [], assertion: true
+      });
+      return { message: `已知角断言成立：∠${a}${v}${b}=${exact}°（当前 ${fmt(deg, 2)}°，未改动点坐标）` };
+    },
+
     setEqualSegments(action, ctx) {
       const gate = phaseAGateFor(action);
       if (gate) return gate;
@@ -5961,6 +5994,7 @@
     setEqualSegments: ['a', 'b', 'c', 'd'],
     setEqualArcs: ['a', 'b', 'c', 'd'],
     setGivenAngle: ['a', 'v', 'b'],
+    assertAngle: ['a', 'v', 'b'],
     addRelation: ['a', 'b', 'c', 'd'],
     showAngle: ['a', 'v', 'b']
   };

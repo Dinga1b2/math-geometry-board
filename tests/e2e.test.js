@@ -1186,6 +1186,372 @@ function assert(cond, message) {
       /已应用/.test(motionApplied.status) && motionApplied.pType === 'onSeg' && motionApplied.count === 4,
       JSON.stringify(motionApplied));
 
+    /* ---------- 已知角语义统一：角度断言 / 构造约束 / 自由显示 ---------- */
+    const angleSemantics = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const angleAt = (V, A, B) => {
+        const pos = api.getPositions();
+        const p = pos[A]; const q = pos[V]; const r = pos[B];
+        if (!p || !q || !r) return null;
+        const v1 = { x: p.x - q.x, y: p.y - q.y };
+        const v2 = { x: r.x - q.x, y: r.y - q.y };
+        const c = (v1.x * v2.x + v1.y * v2.y) / (Math.hypot(v1.x, v1.y) * Math.hypot(v2.x, v2.y));
+        return Math.round(Math.acos(Math.max(-1, Math.min(1, c))) * 180 * 1e6 / Math.PI) / 1e6;
+      };
+      const snap = () => {
+        const pos = api.getPositions();
+        return { A: [pos.A.x, pos.A.y], B: [pos.B.x, pos.B.y], C: [pos.C.x, pos.C.y] };
+      };
+      const setup = (x, y) => {
+        api.newProject();
+        api.executeText('点 A (1,0)\n点 B (0,0)\n点 C (' + x + ',' + y + ')', {});
+      };
+
+      // 1) 断言满足：只校验并记录 givenAngle，不移动点坐标
+      setup(0.5, 0.8660254037844386);
+      const beforeSat = snap();
+      const sat = api.executeText('已知∠ABC=60°', {});
+      const afterSat = snap();
+      const satState = {
+        errors: sat.errors.map((e) => e.error),
+        types: ((api.lastActionBatch() || {}).actions || []).map((a) => a.type),
+        conds: api.state.conditions.map((c) => c.kind),
+        labels: api.state.conditions.map((c) => c.label),
+        docConstraints: api.getDocument().constraints.map((c) => c.type),
+        angle: angleAt('B', 'A', 'C'),
+        sameCoords: JSON.stringify(beforeSat) === JSON.stringify(afterSat),
+        validationErrors: api.validation().errors.map((e) => e.code)
+      };
+
+      // 2) 断言不满足：拒绝执行，不改坐标、不添加条件
+      setup(0, 1);
+      const beforeUnsat = snap();
+      const unsat = api.executeText('已知∠ABC=60°', {});
+      const afterUnsat = snap();
+      const unsatState = {
+        errors: unsat.errors.map((e) => e.error),
+        conds: api.state.conditions.length,
+        sameCoords: JSON.stringify(beforeUnsat) === JSON.stringify(afterUnsat),
+        angle: angleAt('B', 'A', 'C')
+      };
+
+      // 3) 缺少顶点：断言与显式构造都不自动补点
+      api.newProject();
+      const miss = api.executeText('已知∠ABC=60°', {});
+      const missState = {
+        errors: miss.errors.map((e) => (e.code || '') + '|' + e.error),
+        points: api.state.points.size,
+        conds: api.state.conditions.length
+      };
+      api.newProject();
+      const missConstruct = api.executeText('构造∠ABC=60°', {});
+      const missConstructState = {
+        errors: missConstruct.errors.map((e) => (e.code || '') + '|' + e.error),
+        points: api.state.points.size,
+        conds: api.state.conditions.length
+      };
+
+      // 4) 构造约束：建立 angle 条件，目标点变为 anglePt，角度=60
+      api.newProject();
+      const cons = api.executeText('三角形 ABC\n构造∠ABC=60°', {});
+      const consState = {
+        errors: cons.errors.map((e) => e.error),
+        types: ((api.lastActionBatch() || {}).actions || []).map((a) => a.type),
+        conds: api.state.conditions.map((c) => c.kind),
+        cType: api.state.points.get('C') && api.state.points.get('C').type,
+        angle: angleAt('B', 'A', 'C'),
+        docConstraints: api.getDocument().constraints.map((c) => c.type),
+        validationErrors: api.validation().errors.map((e) => e.code)
+      };
+
+      // 5) 约束冲突：同一角给出 80° 与 60°，整批拒绝且几何不变
+      api.newProject();
+      api.executeText('三角形 ABC', {});
+      const beforeConflict = snap();
+      const conflict = api.executeText('构造∠ABC=80°\n构造∠ABC=60°', {});
+      const afterConflict = snap();
+      const conflictState = {
+        errors: conflict.errors.map((e) => (e.code || '') + '|' + e.error),
+        sameCoords: JSON.stringify(beforeConflict) === JSON.stringify(afterConflict),
+        conds: api.state.conditions.length
+      };
+
+      // 6) 自由显示：只标注，不生成任何条件或约束
+      api.newProject();
+      api.executeText('三角形 ABC', {});
+      const show = api.executeText('显示角 ABC', {});
+      const showState = {
+        errors: show.errors.map((e) => e.error),
+        conds: api.state.conditions.length,
+        docConstraints: api.getDocument().constraints.length,
+        marks: api.state.marks.angles.size,
+        extra: api.state.extraAngles.size,
+        types: ((api.lastActionBatch() || {}).actions || []).map((a) => a.type)
+      };
+      return { satState, unsatState, missState, missConstructState, consState, conflictState, showState };
+    });
+
+    check('角度断言（满足）：只校验并记录 givenAngle，不移动点',
+      angleSemantics.satState.errors.length === 0 &&
+      angleSemantics.satState.types.includes('assertAngle') &&
+      angleSemantics.satState.conds.includes('givenAngle') && !angleSemantics.satState.conds.includes('angle') &&
+      angleSemantics.satState.sameCoords &&
+      Math.abs(angleSemantics.satState.angle - 60) < 1e-6 &&
+      angleSemantics.satState.docConstraints.includes('given-angle') &&
+      angleSemantics.satState.labels.some((l) => /^已知∠ABC=60°/.test(l || '')) &&
+      angleSemantics.satState.validationErrors.length === 0,
+      JSON.stringify(angleSemantics.satState));
+
+    check('角度断言（不满足）：明确阻止执行且不改点、不加条件',
+      angleSemantics.unsatState.errors.some((e) => /不满足/.test(e) && /不会移动点|构造∠/.test(e)) &&
+      angleSemantics.unsatState.conds === 0 && angleSemantics.unsatState.sameCoords &&
+      Math.abs(angleSemantics.unsatState.angle - 90) < 1e-6,
+      JSON.stringify(angleSemantics.unsatState));
+
+    check('角度断言与构造约束（缺少顶点）：不自动补点并阻止执行',
+      angleSemantics.missState.errors.some((e) => /缺失父点|点 A|不存在/.test(e)) &&
+      angleSemantics.missState.points === 0 && angleSemantics.missState.conds === 0 &&
+      angleSemantics.missConstructState.errors.some((e) => /缺失父点|点 A|不存在/.test(e)) &&
+      angleSemantics.missConstructState.points === 0,
+      JSON.stringify({ miss: angleSemantics.missState, missConstruct: angleSemantics.missConstructState }));
+
+    check('角度构造约束：建立 angle 条件并解出 60°（目标点成为 anglePt）',
+      angleSemantics.consState.errors.length === 0 &&
+      angleSemantics.consState.types.includes('setAngle') &&
+      JSON.stringify(angleSemantics.consState.conds) === JSON.stringify(['angle']) &&
+      angleSemantics.consState.cType === 'anglePt' &&
+      Math.abs(angleSemantics.consState.angle - 60) < 1e-3 &&
+      angleSemantics.consState.docConstraints.includes('angle') &&
+      angleSemantics.consState.validationErrors.length === 0,
+      JSON.stringify(angleSemantics.consState));
+
+    check('角度构造约束冲突：同一角不同度数整批拒绝且几何不变',
+      angleSemantics.conflictState.errors.some((e) => /E_MATH_CONFLICT/.test(e)) &&
+      angleSemantics.conflictState.sameCoords && angleSemantics.conflictState.conds === 0,
+      JSON.stringify(angleSemantics.conflictState));
+
+    check('自由显示角只标注，不生成条件约束',
+      angleSemantics.showState.errors.length === 0 &&
+      angleSemantics.showState.types.includes('showAngle') &&
+      angleSemantics.showState.conds === 0 && angleSemantics.showState.docConstraints === 0 &&
+      angleSemantics.showState.marks > 0 && angleSemantics.showState.extra > 0,
+      JSON.stringify(angleSemantics.showState));
+
+    // NL UI：断言满足 → 可应用且不改点
+    await page.evaluate(() => {
+      window.GeoApp.newProject();
+      window.GeoApp.executeText('点 A (1,0)\n点 B (0,0)\n点 C (0.5,0.8660254037844386)', {});
+    });
+    await page.locator('#nlInput').fill('已知∠ABC=60°');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const assertNlBefore = await page.evaluate(() => ({
+      preview: document.getElementById('nlPreview').textContent.replace(/\s+/g, ' '),
+      enabled: !document.getElementById('nlApplyBtn').disabled,
+      c: window.GeoApp.getPositions().C
+    }));
+    await page.locator('#nlApplyBtn').click();
+    await page.waitForTimeout(250);
+    const assertNlAfter = await page.evaluate(() => ({
+      status: document.getElementById('nlStatus').textContent.replace(/\s+/g, ' '),
+      c: window.GeoApp.getPositions().C,
+      conds: window.GeoApp.state.conditions.map((c) => c.kind),
+      labels: window.GeoApp.state.conditions.map((c) => c.label),
+      points: window.GeoApp.state.points.size
+    }));
+    check('NL 已知角断言（满足）：预览可应用且不改点坐标',
+      assertNlBefore.enabled && /已知\s*∠ABC\s*=\s*60°/.test(assertNlBefore.preview) &&
+      /已应用/.test(assertNlAfter.status) &&
+      Math.abs(assertNlAfter.c.x - assertNlBefore.c.x) < 1e-9 &&
+      Math.abs(assertNlAfter.c.y - assertNlBefore.c.y) < 1e-9 &&
+      JSON.stringify(assertNlAfter.conds) === JSON.stringify(['givenAngle']) &&
+      assertNlAfter.labels.some((l) => /^已知∠ABC=60°/.test(l || '')) &&
+      assertNlAfter.points === 3,
+      JSON.stringify({ before: assertNlBefore, after: assertNlAfter }));
+
+    // NL UI：断言不满足 → 明确提示并回滚
+    await page.evaluate(() => {
+      window.GeoApp.newProject();
+      window.GeoApp.executeText('点 A (1,0)\n点 B (0,0)\n点 C (0,1)', {});
+    });
+    await page.locator('#nlInput').fill('已知∠ABC=60°');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const unsatBefore = await page.evaluate(() => ({
+      enabled: !document.getElementById('nlApplyBtn').disabled,
+      c: window.GeoApp.getPositions().C,
+      conds: window.GeoApp.state.conditions.length,
+      hist: window.GeoApp.history().length
+    }));
+    await page.locator('#nlApplyBtn').click();
+    await page.waitForTimeout(250);
+    const unsatAfter = await page.evaluate(() => ({
+      status: document.getElementById('nlStatus').textContent.replace(/\s+/g, ' '),
+      c: window.GeoApp.getPositions().C,
+      conds: window.GeoApp.state.conditions.length,
+      hist: window.GeoApp.history().length
+    }));
+    check('NL 已知角断言（不满足）：明确提示并整批回滚，不改坐标',
+      unsatBefore.enabled && /现有图形不满足/.test(unsatAfter.status) &&
+      /已整批回滚|画布未改变/.test(unsatAfter.status) &&
+      Math.abs(unsatAfter.c.x - unsatBefore.c.x) < 1e-9 &&
+      Math.abs(unsatAfter.c.y - unsatBefore.c.y) < 1e-9 &&
+      unsatAfter.conds === unsatBefore.conds && unsatAfter.hist === unsatBefore.hist,
+      JSON.stringify({ before: unsatBefore, after: unsatAfter }));
+
+    // NL UI：缺少顶点 → 应用前检查阻止
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('已知∠ABC=60°');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const missNl = await page.evaluate(() => ({
+      preview: document.getElementById('nlPreview').textContent.replace(/\s+/g, ' '),
+      enabled: !document.getElementById('nlApplyBtn').disabled,
+      points: window.GeoApp.state.points.size
+    }));
+    check('NL 已知角断言（缺少顶点）：应用前检查阻止，不自动建点',
+      !missNl.enabled && /应用前检查/.test(missNl.preview) &&
+      /点 A|没有被任何构造定义|不存在/.test(missNl.preview) && missNl.points === 0,
+      JSON.stringify(missNl));
+
+    // NL UI：构造角 → 建立 angle 约束
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('作三角形ABC，构造∠ABC=60°');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const consNlBefore = await page.evaluate(() => ({
+      preview: document.getElementById('nlPreview').textContent.replace(/\s+/g, ' '),
+      enabled: !document.getElementById('nlApplyBtn').disabled
+    }));
+    await page.locator('#nlApplyBtn').click();
+    await page.waitForTimeout(280);
+    const consNlAfter = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const pos = api.getPositions();
+      const v1 = { x: pos.A.x - pos.B.x, y: pos.A.y - pos.B.y };
+      const v2 = { x: pos.C.x - pos.B.x, y: pos.C.y - pos.B.y };
+      const c = (v1.x * v2.x + v1.y * v2.y) / (Math.hypot(v1.x, v1.y) * Math.hypot(v2.x, v2.y));
+      const deg = Math.round(Math.acos(Math.max(-1, Math.min(1, c))) * 180 * 1e6 / Math.PI) / 1e6;
+      return {
+        status: document.getElementById('nlStatus').textContent.replace(/\s+/g, ' '),
+        types: ((api.lastActionBatch() || {}).actions || []).map((a) => a.type),
+        conds: api.state.conditions.map((c) => c.kind),
+        cType: api.state.points.get('C') && api.state.points.get('C').type,
+        deg,
+        docConstraints: api.getDocument().constraints.map((c) => c.type)
+      };
+    });
+    check('NL 构造角：按约束机制建立 angle 条件并解出 60°',
+      consNlBefore.enabled && /已应用/.test(consNlAfter.status) &&
+      consNlAfter.types.includes('setAngle') &&
+      JSON.stringify(consNlAfter.conds) === JSON.stringify(['angle']) &&
+      consNlAfter.cType === 'anglePt' && Math.abs(consNlAfter.deg - 60) < 1e-3 &&
+      consNlAfter.docConstraints.includes('angle'),
+      JSON.stringify({ before: consNlBefore, after: consNlAfter }));
+
+    // NL UI：构造角改写已有 fixed 点 → 需要授权确认
+    await page.evaluate(() => {
+      window.GeoApp.newProject();
+      window.GeoApp.executeText('点 A (1,0)\n点 B (0,0)\n点 C (0,0.5)', {});
+    });
+    await page.locator('#nlInput').fill('构造∠ABC=60°');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const authParse = await page.evaluate(() => ({
+      enabled: !document.getElementById('nlApplyBtn').disabled,
+      c: window.GeoApp.getPositions().C
+    }));
+    await page.locator('#nlApplyBtn').click();
+    await page.waitForTimeout(280);
+    const angleAuthBar = await page.evaluate(() => {
+      const el = document.querySelector('#nlStatus .redefine-confirm') || document.querySelector('.redefine-confirm');
+      return el ? {
+        rows: el.querySelectorAll('.redefine-row').length,
+        confirms: el.querySelectorAll('[data-redefine="confirm"]').length,
+        text: el.textContent.replace(/\s+/g, ' '),
+        c: window.GeoApp.getPositions().C,
+        conds: window.GeoApp.state.conditions.length
+      } : null;
+    });
+    check('NL 构造角修改已有 fixed 点需用户确认（不静默移动）',
+      authParse.enabled && !!angleAuthBar && angleAuthBar.rows === 1 && angleAuthBar.confirms === 1 &&
+      /点 C/.test(angleAuthBar.text) && /定角|角/.test(angleAuthBar.text) &&
+      Math.abs(angleAuthBar.c.x - authParse.c.x) < 1e-9 && Math.abs(angleAuthBar.c.y - authParse.c.y) < 1e-9 &&
+      angleAuthBar.conds === 0,
+      JSON.stringify({ parse: authParse, bar: angleAuthBar }));
+
+    await page.locator('#nlStatus [data-redefine="cancel"]').click();
+    await page.waitForTimeout(240);
+    const authCancel = await page.evaluate(() => ({
+      c: window.GeoApp.getPositions().C,
+      conds: window.GeoApp.state.conditions.length,
+      bars: document.querySelectorAll('.redefine-confirm').length
+    }));
+    check('取消构造角授权后模型不变',
+      Math.abs(authCancel.c.x - authParse.c.x) < 1e-9 && Math.abs(authCancel.c.y - authParse.c.y) < 1e-9 &&
+      authCancel.conds === 0 && authCancel.bars === 0,
+      JSON.stringify(authCancel));
+
+    await page.locator('#nlInput').fill('构造∠ABC=60°');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(200);
+    await page.locator('#nlApplyBtn').click();
+    await page.waitForTimeout(260);
+    const histBeforeAuth = await page.evaluate(() => window.GeoApp.history().length);
+    await page.locator('#nlStatus [data-redefine="confirm"]').click();
+    await page.waitForTimeout(320);
+    const authConfirmed = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const pos = api.getPositions();
+      const v1 = { x: pos.A.x - pos.B.x, y: pos.A.y - pos.B.y };
+      const v2 = { x: pos.C.x - pos.B.x, y: pos.C.y - pos.B.y };
+      const c = (v1.x * v2.x + v1.y * v2.y) / (Math.hypot(v1.x, v1.y) * Math.hypot(v2.x, v2.y));
+      const deg = Math.round(Math.acos(Math.max(-1, Math.min(1, c))) * 180 * 1e6 / Math.PI) / 1e6;
+      return {
+        cType: api.state.points.get('C') && api.state.points.get('C').type,
+        conds: api.state.conditions.map((c) => c.kind),
+        deg,
+        hist: api.history().length,
+        bars: document.querySelectorAll('.redefine-confirm').length
+      };
+    });
+    check('确认构造角授权后按约束生效且只加一条历史',
+      authConfirmed.cType === 'anglePt' &&
+      JSON.stringify(authConfirmed.conds) === JSON.stringify(['angle']) &&
+      Math.abs(authConfirmed.deg - 60) < 1e-3 &&
+      authConfirmed.hist === histBeforeAuth + 1 && authConfirmed.bars === 0,
+      JSON.stringify({ histBeforeAuth, authConfirmed }));
+
+    // NL UI + 测量：显示角/测量只标注，不生成条件约束
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('作三角形ABC，显示∠ABC');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    await page.locator('#nlApplyBtn').click();
+    await page.waitForTimeout(250);
+    const displayNl = await page.evaluate(() => ({
+      types: ((window.GeoApp.lastActionBatch() || {}).actions || []).map((a) => a.type),
+      conds: window.GeoApp.state.conditions.length,
+      docConstraints: window.GeoApp.getDocument().constraints.length,
+      marks: window.GeoApp.state.marks.angles.size,
+      extra: window.GeoApp.state.extraAngles.size,
+      status: document.getElementById('nlStatus').textContent.replace(/\s+/g, ' ')
+    }));
+    await page.evaluate(() => document.getElementById('measureAllAngles').click());
+    await page.waitForTimeout(150);
+    const displayMeasure = await page.evaluate(() => ({
+      conds: window.GeoApp.state.conditions.length,
+      docConstraints: window.GeoApp.getDocument().constraints.length,
+      marks: window.GeoApp.state.marks.angles.size
+    }));
+    check('自由显示角与测量只标注，不生成条件约束',
+      displayNl.types.includes('showAngle') && /已应用/.test(displayNl.status) &&
+      displayNl.conds === 0 && displayNl.docConstraints === 0 &&
+      displayNl.marks > 0 && displayNl.extra > 0 &&
+      displayMeasure.conds === 0 && displayMeasure.docConstraints === 0 &&
+      displayMeasure.marks >= displayNl.marks,
+      JSON.stringify({ displayNl, displayMeasure }));
+
     await page.evaluate(() => window.GeoApp.newProject());
     await page.locator('#nlInput').fill('在△ABC中，AB=5，求阴影面积。');
     await page.locator('#nlParseBtn').click();

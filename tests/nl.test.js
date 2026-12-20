@@ -665,6 +665,91 @@ test('关系词之外的残余字母/数字阻止应用，且与逗号分句写�
   }
 });
 
+test('角度语义统一：已知断言、构造约束与显示角分别编译', () => {
+  const assertR = parser.parse('已知∠ABC=60°');
+  assert(JSON.stringify(assertR.commands) === JSON.stringify(['已知∠ABC=60°']), JSON.stringify(assertR.commands));
+  assert(!assertR.hasError && !assertR.hasBlocker, JSON.stringify([assertR.error, assertR.unresolved]));
+  assert(assertR.recognized.conditions.some((c) => /仅校验/.test(c.label)), JSON.stringify(assertR.recognized.conditions));
+  const assertActs = GeoNLActions.toActions(assertR, { doc: emptyDoc() });
+  assert(assertActs.errors.length === 0 && assertActs.actions.length === 1 &&
+    assertActs.actions[0].type === 'assertAngle' && assertActs.actions[0].value === 60 &&
+    !assertActs.actions[0].autoPoints, JSON.stringify(assertActs.actions));
+
+  const construction = parser.parse('构造∠ABC=60°');
+  assert(JSON.stringify(construction.commands) === JSON.stringify(['构造∠ABC=60°']), JSON.stringify(construction.commands));
+  assert(!construction.hasError && !construction.hasBlocker, JSON.stringify([construction.error, construction.unresolved]));
+  const consActs = GeoNLActions.toActions(construction, { doc: emptyDoc() });
+  assert(consActs.errors.length === 0 && consActs.actions.length === 1 &&
+    consActs.actions[0].type === 'setAngle' && consActs.actions[0].value === 60 &&
+    consActs.actions[0].noAutoPoints === true, JSON.stringify(consActs.actions));
+  for (const syn of ['作∠ABC=60°', '画∠ABC=60°']) {
+    const r = parser.parse(syn);
+    assert(JSON.stringify(r.commands) === JSON.stringify(['构造∠ABC=60°']), `${syn}：${JSON.stringify(r.commands)}`);
+    const acts = GeoNLActions.toActions(r, { doc: emptyDoc() });
+    assert(acts.actions.length === 1 && acts.actions[0].type === 'setAngle', `${syn}：${JSON.stringify(acts.actions)}`);
+  }
+
+  const display = parser.parse('显示∠ABC');
+  assert(JSON.stringify(display.commands) === JSON.stringify(['显示角∠ABC']), JSON.stringify(display.commands));
+  assert(display.recognized.conditions.some((c) => /不生成约束/.test(c.label)), JSON.stringify(display.recognized.conditions));
+  const showActs = GeoNLActions.toActions(display, { doc: emptyDoc() });
+  assert(showActs.actions.length === 1 && showActs.actions[0].type === 'showAngle', JSON.stringify(showActs.actions));
+  for (const syn of ['显示角∠ABC', '显示角ABC', '标注∠ABC']) {
+    const r = parser.parse(syn);
+    assert(JSON.stringify(r.commands) === JSON.stringify(['显示角∠ABC']), `${syn}：${JSON.stringify(r.commands)}`);
+  }
+
+  // 既有默认语义保持：裸 ∠... 仍是已知角识别；已知角∠... 仍是宽松已知角
+  for (const text of ['∠ABC=60°', '作三角形ABC，∠ABC=60°']) {
+    const r = parser.parse(text);
+    assert((r.commands || []).some((cmd) => cmd.startsWith('已知角')), `${text}：${JSON.stringify(r.commands)}`);
+    const acts = GeoNLActions.toActions(r, { doc: emptyDoc() });
+    assert(acts.actions.some((a) => a.type === 'setGivenAngle'), `${text}：${JSON.stringify(acts.actions)}`);
+  }
+  const legacy = parser.parse('已知角∠ABC=60°');
+  assert(JSON.stringify(legacy.commands) === JSON.stringify(['已知角∠ABC=60°']), JSON.stringify(legacy.commands));
+  const legacyActs = GeoNLActions.toActions(legacy, { doc: emptyDoc() });
+  assert(legacyActs.actions[0].type === 'setGivenAngle', JSON.stringify(legacyActs.actions));
+});
+
+test('角度断言与构造约束：校验链覆盖顶点存在与缺失', () => {
+  const doc60 = docWithPoints([
+    { name: 'A', type: 'fixed', x: 1, y: 0, manual: false },
+    { name: 'B', type: 'fixed', x: 0, y: 0, manual: false },
+    { name: 'C', type: 'fixed', x: 0.5, y: Math.sqrt(3) / 2, manual: false }
+  ]);
+  const assertR = parser.parse('已知∠ABC=60°');
+  const assertActs = GeoNLActions.toActions(assertR, { doc: doc60 });
+  assert(GeoNLActions.validate(assertR, assertActs.actions, doc60, {}).ok, '已有 A/B/C 时断言应通过校验');
+
+  const empty = emptyDoc();
+  const missingActs = GeoNLActions.toActions(assertR, { doc: empty });
+  const missing = GeoNLActions.validate(assertR, missingActs.actions, empty, {});
+  assert(!missing.ok && missing.errors.some((e) => /点 A|不存在/.test(e.error)), JSON.stringify(missing.errors));
+
+  const consR = parser.parse('构造∠ABC=60°');
+  const consActs = GeoNLActions.toActions(consR, { doc: doc60 });
+  assert(GeoNLActions.validate(consR, consActs.actions, doc60, {}).ok, '已有 A/B/C 时构造约束应通过校验');
+  const consMissing = GeoNLActions.validate(consR, GeoNLActions.toActions(consR, { doc: empty }).actions, empty, {});
+  assert(!consMissing.ok && consMissing.errors.some((e) => /点 A|不存在/.test(e.error)), JSON.stringify(consMissing.errors));
+
+  const withTri = parser.parse('作三角形ABC，构造∠ABC=60°');
+  const triActs = GeoNLActions.toActions(withTri, { doc: empty });
+  assert(triActs.actions.map((a) => a.type).join(',') === 'createPolygon,setAngle', JSON.stringify(triActs.actions));
+  const triV = GeoNLActions.validate(withTri, triActs.actions, empty, {});
+  assert(triV.ok, JSON.stringify(triV.errors));
+});
+
+test('自由显示角不生成角度条件', () => {
+  const withTri = parser.parse('作三角形ABC，显示∠ABC');
+  assert(JSON.stringify(withTri.commands) === JSON.stringify(['三角形ABC', '显示角∠ABC']), JSON.stringify(withTri.commands));
+  const acts = GeoNLActions.toActions(withTri, { doc: emptyDoc() });
+  assert(acts.actions.map((a) => a.type).join(',') === 'createPolygon,showAngle', JSON.stringify(acts.actions));
+  const v = GeoNLActions.validate(withTri, acts.actions, emptyDoc(), {});
+  assert(v.ok, JSON.stringify(v.errors));
+  assert(!withTri.commands.some((cmd) => /^已知(角)?∠|^构造∠/.test(cmd)), '显示角不得生成角度条件命令');
+});
+
 console.log('\n' + (failures.length ? `${failures.length} FAILURE(S)` : 'ALL PASS') + `  (${passed} passed)`);
 if (failures.length) {
   failures.forEach((f) => console.error(f.name + '\n' + (f.err && f.err.stack ? f.err.stack : f.err)));
