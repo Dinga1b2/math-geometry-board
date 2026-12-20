@@ -367,6 +367,304 @@ test('内置直角示例：角度只产生已知角，不产生 CB=90', () => {
     '角度值被当成定长：' + JSON.stringify(converted.actions));
 });
 
+test('同分句内未消费的几何关系进入未识别并阻止应用（与分句写法一致）', () => {
+  const pairs = [
+    ['作三角形ABC的中线CD。', '作三角形ABC，中线CD。'],
+    ['作三角形ABC的角平分线AD。', '作三角形ABC，角平分线AD。'],
+    ['作三角形ABC的垂直平分线', '作三角形ABC，垂直平分线'],
+    ['作三角形ABC的高CD。', '作三角形ABC，高CD。']
+  ];
+  for (const [one, two] of pairs) {
+    const a = parser.parse(one);
+    const b = parser.parse(two);
+    assert(JSON.stringify(a.commands) === JSON.stringify(b.commands),
+      `${one} 与 ${two} 命令不一致：${JSON.stringify([a.commands, b.commands])}`);
+    assert(JSON.stringify(a.unresolved) === JSON.stringify(b.unresolved),
+      `${one} 与 ${two} 未识别不一致：${JSON.stringify([a.unresolved, b.unresolved])}`);
+    assert(a.hasBlocker === true, `${one} 应因未识别关系阻止应用：${JSON.stringify(a.unresolved)}`);
+  }
+  const mid = parser.parse('作三角形ABC的中线CD。');
+  assert(mid.commands.includes('三角形ABC'), '已识别的三角形仍应保留在命令中');
+  assert(mid.unresolved.some((x) => x.blocking && x.text === '中线CD'), JSON.stringify(mid.unresolved));
+
+  // 合法输入不受影响
+  for (const ok of ['在△ABC中，AB=5，∠B=60°。', '如图，在△ABC中，AB=AC，D为BC边的中点，连接AD。', '三角形ABC，D是AB的中点，E是AC的中点，连接DE']) {
+    const r = parser.parse(ok);
+    assert(!r.hasBlocker, `${ok} 不应被阻止：${JSON.stringify(r.unresolved)}`);
+  }
+});
+
+test('高：AD是BC边上的高不再被误识别为动点，裸高也阻止应用', () => {
+  const alt = parser.parse('在△ABC中，AB=AC，AD是BC边上的高。');
+  assert(!(alt.commands || []).some((c) => /动点/.test(c)), JSON.stringify(alt.commands));
+  assert(alt.hasBlocker, JSON.stringify(alt.unresolved));
+  assert(alt.unresolved.some((x) => x.blocking && /AD是BC边上的高/.test(x.text)), JSON.stringify(alt.unresolved));
+  const altConv = GeoNLActions.toActions(alt, { doc: emptyDoc() });
+  assert(!GeoNLActions.validate(alt, altConv.actions, emptyDoc(), {}).ok, '边上的高不应通过校验');
+
+  for (const [one, two] of [
+    ['作三角形ABC的高。', '作三角形ABC，高。'],
+    ['作三角形ABC的高AD。', '作三角形ABC，高AD。']
+  ]) {
+    const a = parser.parse(one);
+    const b = parser.parse(two);
+    assert(JSON.stringify(a.commands) === JSON.stringify(b.commands),
+      `${one} 与 ${two} 命令不一致：${JSON.stringify([a.commands, b.commands])}`);
+    assert(JSON.stringify(a.unresolved) === JSON.stringify(b.unresolved),
+      `${one} 与 ${two} 未识别不一致：${JSON.stringify([a.unresolved, b.unresolved])}`);
+    assert(a.hasBlocker === true, `${one} 应阻止应用：${JSON.stringify(a.unresolved)}`);
+  }
+  const bare = parser.parse('作三角形ABC，高。');
+  assert(bare.unresolved.some((x) => x.blocking && x.text === '高'), JSON.stringify(bare.unresolved));
+  const edge = parser.parse('作三角形ABC的边AB上的高。');
+  assert(edge.hasBlocker, JSON.stringify(edge.unresolved));
+
+  // 合法写法不受影响：边上动点、边上中点
+  for (const ok of ['点P是线段AB上一动点', '点P是AB边上一点']) {
+    const r = parser.parse(ok);
+    assert((r.commands || []).join(',') === '动点P在线段AB上' && !r.hasBlocker,
+      `${ok} 解析异常：${JSON.stringify([r.commands, r.unresolved])}`);
+  }
+  const midEdge = parser.parse('在△ABC中，D是AB边上的中点。');
+  assert((midEdge.commands || []).join(',') === '三角形ABC,中点DAB', JSON.stringify(midEdge.commands));
+  assert(!midEdge.hasBlocker, JSON.stringify(midEdge.unresolved));
+  const midConv = GeoNLActions.toActions(midEdge, { doc: emptyDoc() });
+  assert(GeoNLActions.validate(midEdge, midConv.actions, emptyDoc(), {}).ok, '边上的中点应正常校验通过');
+});
+
+test('角度与定长同分句：角度值不再吞掉后面的 AB=5', () => {
+  const r = parser.parse('作三角形ABC，∠ABC=60°AB=5');
+  assert(!r.hasError && !r.hasBlocker, JSON.stringify({ err: r.error, un: r.unresolved }));
+  assert(r.commands.includes('AB=5'), JSON.stringify(r.commands));
+  assert(r.commands.includes('已知角∠ABC=60°'), JSON.stringify(r.commands));
+  assert(!r.commands.includes('CB=90'), JSON.stringify(r.commands));
+  const converted = GeoNLActions.toActions(r, { doc: emptyDoc() });
+  const dist = converted.actions.filter((a) => a.type === 'setDistance');
+  assert(dist.length === 1 && dist[0].value === 5, JSON.stringify(converted.actions));
+  const angles = converted.actions.filter((a) => a.type === 'setGivenAngle');
+  assert(angles.length === 1 && angles[0].value === 60, JSON.stringify(converted.actions));
+  assert(GeoNLActions.validate(r, converted.actions, emptyDoc(), {}).ok, '角度与定长同句应校验通过');
+
+  // 角度后紧跟垂直关系不能被一并吞掉
+  const rel = parser.parse('作三角形ABC，∠ABC=60°AB⊥CD');
+  assert(rel.hasBlocker && rel.unresolved.some((x) => x.blocking && /垂直/.test(x.reason)), JSON.stringify(rel.unresolved));
+});
+
+test('残余关系词表与整句检测一致：中位线/延长线/外接圆/中点/交于', () => {
+  const pairs = [
+    ['作三角形ABC的中位线DE。', '作三角形ABC，中位线DE。'],
+    ['作三角形ABC的延长线AD。', '作三角形ABC，延长线AD。'],
+    ['作三角形ABC的外接圆。', '作三角形ABC，外接圆。'],
+    ['作三角形ABC，点D在线段AB上，连接CD交AB于E', '作三角形ABC，点D在线段AB上，连接CD，交AB于E']
+  ];
+  for (const [one, two] of pairs) {
+    const a = parser.parse(one);
+    const b = parser.parse(two);
+    assert(JSON.stringify(a.commands) === JSON.stringify(b.commands),
+      `${one} 与 ${two} 命令不一致：${JSON.stringify([a.commands, b.commands])}`);
+    assert(JSON.stringify(a.unresolved) === JSON.stringify(b.unresolved),
+      `${one} 与 ${two} 未识别不一致：${JSON.stringify([a.unresolved, b.unresolved])}`);
+    assert(a.hasBlocker === true, `${one} 应阻止应用：${JSON.stringify(a.unresolved)}`);
+  }
+  for (const one of ['作三角形ABC的AB中点。', '作三角形ABC，AB中点。']) {
+    const r = parser.parse(one);
+    assert(r.hasBlocker && r.unresolved.some((x) => x.blocking && /中点/.test(x.text)),
+      `${one} 应阻止应用：${JSON.stringify(r.unresolved)}`);
+    assert(r.commands.includes('三角形ABC'), `${one} 应保留已识别的三角形`);
+  }
+  const inter = parser.parse('作三角形ABC，点D在线段AB上，连接CD交AB于E');
+  assert(!(inter.commands || []).some((c) => c.startsWith('交点')), JSON.stringify(inter.commands));
+  const conv = GeoNLActions.toActions(inter, { doc: emptyDoc() });
+  assert(!GeoNLActions.validate(inter, conv.actions, emptyDoc(), {}).ok, '未识别的交于关系不应通过校验');
+});
+
+test('非阻塞的不支持模式（面积/周长）不得吞掉残余阻塞关系', () => {
+  for (const text of ['作三角形ABC的中线CD并求面积', '作三角形ABC的中线CD并求周长']) {
+    const r = parser.parse(text);
+    assert(!r.hasError, `${text} 不应报解析错误：${JSON.stringify(r.error)}`);
+    assert(r.hasBlocker === true, `${text} 应阻止应用：${JSON.stringify(r.unresolved)}`);
+    assert(r.unresolved.some((x) => x.blocking && /中线CD/.test(x.text)), JSON.stringify(r.unresolved));
+    const conv = GeoNLActions.toActions(r, { doc: emptyDoc() });
+    assert(!GeoNLActions.validate(r, conv.actions, emptyDoc(), {}).ok, `${text} 校验不应通过`);
+  }
+  // 仅面积/周长（无残余关系）仍保持“警告但允许构造”
+  const area = parser.parse('在△ABC中，AB=5，求阴影面积。');
+  assert(!area.hasBlocker, JSON.stringify(area.unresolved));
+  assert(area.unresolved.some((x) => !x.blocking && /面积/.test(x.reason)), JSON.stringify(area.unresolved));
+  const areaConv = GeoNLActions.toActions(area, { doc: emptyDoc() });
+  assert(GeoNLActions.validate(area, areaConv.actions, emptyDoc(), {}).ok, '仅面积提示不应阻止校验');
+});
+
+test('圆半径只取数值表达式：同分句后续关系/条件不被吞掉', () => {
+  const okCases = [
+    ['圆O的半径为3', '圆O3'],
+    ['圆O的半径是3/2', '圆O3/2'],
+    ['圆O的半径为2√3', '圆O2√3'],
+    ['圆O的半径为π/2', '圆Oπ/2'],
+    ['圆O的半径为2+√3', '圆O2+√3'],
+    ['圆O半径为3，圆P半径为4', '圆O3,圆P4'],
+    ['以O为圆心，半径是3作圆', '圆O3']
+  ];
+  for (const [text, cmds] of okCases) {
+    const r = parser.parse(text);
+    assert((r.commands || []).join(',') === cmds, `${text} 命令异常：${JSON.stringify(r.commands)}`);
+    assert(!r.hasError && !r.hasBlocker, `${text} 不应报错或被阻止：${JSON.stringify([r.error, r.unresolved])}`);
+  }
+
+  // 同分句后续关系与逗号分句写法结论一致
+  for (const [one, two] of [
+    ['圆O的半径是3AB⊥CD', '圆O的半径是3，AB⊥CD'],
+    ['圆O的半径是3中线CD', '圆O的半径是3，中线CD']
+  ]) {
+    const a = parser.parse(one);
+    const b = parser.parse(two);
+    assert(JSON.stringify(a.commands) === JSON.stringify(b.commands),
+      `${one} 与 ${two} 命令不一致：${JSON.stringify([a.commands, b.commands])}`);
+    assert(JSON.stringify(a.unresolved) === JSON.stringify(b.unresolved),
+      `${one} 与 ${two} 未识别不一致：${JSON.stringify([a.unresolved, b.unresolved])}`);
+    assert(a.hasBlocker === true, `${one} 应阻止应用：${JSON.stringify(a.unresolved)}`);
+  }
+  const circle = parser.parse('圆O的半径是3AB⊥CD');
+  assert(circle.commands.join(',') === '圆O3', JSON.stringify(circle.commands));
+  assert(circle.unresolved.some((x) => x.blocking && x.text === 'AB垂直CD'), JSON.stringify(circle.unresolved));
+
+  // 后续定长条件也能继续被识别
+  const withLen = parser.parse('圆O的半径是3AB=5');
+  assert(withLen.commands.join(',') === '圆O3,AB=5', JSON.stringify(withLen.commands));
+  assert(!withLen.hasBlocker, JSON.stringify(withLen.unresolved));
+});
+
+test('同一分句多个残余关系逐个报告（与逗号分句写法一致）', () => {
+  const pairs = [
+    ['作三角形ABC的中线CD并作高BE。', '作三角形ABC，中线CD，高BE。'],
+    ['作三角形ABC的高AD和中线BE。', '作三角形ABC，高AD，中线BE。'],
+    ['作三角形ABC的中线CD高BE。', '作三角形ABC，中线CD，高BE。']
+  ];
+  for (const [one, two] of pairs) {
+    const a = parser.parse(one);
+    const b = parser.parse(two);
+    assert(JSON.stringify(a.commands) === JSON.stringify(b.commands),
+      `${one} 与 ${two} 命令不一致：${JSON.stringify([a.commands, b.commands])}`);
+    assert(JSON.stringify(a.unresolved) === JSON.stringify(b.unresolved),
+      `${one} 与 ${two} 未识别不一致：${JSON.stringify([a.unresolved, b.unresolved])}`);
+    assert(a.hasBlocker === true, `${one} 应阻止应用：${JSON.stringify(a.unresolved)}`);
+  }
+  const three = parser.parse('作三角形ABC的中线CD并作高BE并作角平分线AF');
+  const texts = three.unresolved.filter((x) => x.blocking).map((x) => x.text);
+  assert(JSON.stringify(texts) === JSON.stringify(['中线CD', '高BE', '角平分线AF']), JSON.stringify(texts));
+
+  // 相同残余不重复报告；已消费的后续构造不混入未识别文本
+  const dup = parser.parse('作三角形ABC的中线CD并中线CD');
+  assert(dup.unresolved.filter((x) => x.blocking).length === 1, JSON.stringify(dup.unresolved));
+  const mixed = parser.parse('作三角形ABC的高AD连接BC');
+  assert(mixed.commands.join(',') === '三角形ABC,线段BC', JSON.stringify(mixed.commands));
+  assert(mixed.unresolved.length === 1 && mixed.unresolved[0].blocking && mixed.unresolved[0].text === '高AD',
+    JSON.stringify(mixed.unresolved));
+});
+
+test('stripConclusions 不残留悬垂连词，提示文本准确', () => {
+  for (const text of [
+    '作三角形ABC的中线CD并求证BD=CD',
+    '作三角形ABC，中线CD并求证BD=CD',
+    '作三角形ABC的中线CD并证明BE=CE',
+    '作三角形ABC的中线CD并且求证BD=CD'
+  ]) {
+    const r = parser.parse(text);
+    assert(r.hasBlocker, `${text} 应阻止应用：${JSON.stringify(r.unresolved)}`);
+    const hit = r.unresolved.find((x) => x.blocking);
+    assert(hit && hit.text === '中线CD', `${text} 提示文本不应残留连词：${JSON.stringify(r.unresolved)}`);
+  }
+  // “总和”等词尾的“和”不能被误删
+  const sum = parser.parse('作三角形ABC，求面积总和');
+  assert(!sum.hasBlocker, JSON.stringify(sum.unresolved));
+  assert(sum.unresolved.some((x) => /求面积总和/.test(x.text)), JSON.stringify(sum.unresolved));
+});
+
+test('半径单位与歧义表达式必须阻止并给出明确提示', () => {
+  const unit = parser.parse('圆O的半径是3cm');
+  assert(unit.hasBlocker && unit.hasError, JSON.stringify({ block: unit.hasBlocker, err: unit.hasError }));
+  assert(!(unit.commands || []).includes('圆O3'), '不支持的单位不能只提取数字 3：' + JSON.stringify(unit.commands));
+  const uIssue = (unit.unresolved || []).find((x) => x.blocking);
+  assert(uIssue && /单位/.test(uIssue.reason) && /CM/.test(uIssue.reason) && uIssue.text === '3CM',
+    JSON.stringify(unit.unresolved));
+
+  const cnUnit = parser.parse('作三角形ABC，圆O的半径是3厘米');
+  assert(cnUnit.hasBlocker && !cnUnit.hasError, JSON.stringify([cnUnit.hasError, cnUnit.unresolved]));
+  assert((cnUnit.commands || []).join(',') === '三角形ABC', JSON.stringify(cnUnit.commands));
+  assert(cnUnit.unresolved.some((x) => x.blocking && /单位/.test(x.reason) && /厘米/.test(x.reason) && x.text === '3厘米'),
+    JSON.stringify(cnUnit.unresolved));
+
+  const amb = parser.parse('圆O的半径是2AB');
+  assert(amb.hasBlocker, JSON.stringify(amb.unresolved));
+  assert(!(amb.commands || []).includes('圆O2'), '歧义半径不能只提取数字 2：' + JSON.stringify(amb.commands));
+  const aIssue = (amb.unresolved || []).find((x) => x.blocking);
+  assert(aIssue && /半径表达式/.test(aIssue.reason) && /2AB/.test(aIssue.reason) && aIssue.text === '2AB',
+    JSON.stringify(amb.unresolved));
+
+  const amb2 = parser.parse('作三角形ABC，圆O的半径是2AB');
+  assert(amb2.hasBlocker && !amb2.hasError && (amb2.commands || []).join(',') === '三角形ABC',
+    JSON.stringify([amb2.hasError, amb2.commands, amb2.unresolved]));
+
+  // parse → toActions → validate：阻止性结论必须在应用前检查中生效
+  for (const text of ['圆O的半径是3cm', '圆O的半径是2AB', '作三角形ABC，圆O的半径是3cm']) {
+    const r = parser.parse(text);
+    const conv = GeoNLActions.toActions(r, { doc: emptyDoc() });
+    assert(!GeoNLActions.validate(r, conv.actions, emptyDoc(), {}).ok, `${text} 校验不应通过`);
+  }
+
+  // 合法半径写法与长度单位不受影响
+  for (const [text, cmd] of [['圆O的半径是3', '圆O3'], ['圆O的半径是3/2', '圆O3/2'], ['圆O的半径为2√3', '圆O2√3']]) {
+    const r = parser.parse(text);
+    assert((r.commands || []).join(',') === cmd && !r.hasBlocker, `${text} 回归：${JSON.stringify([r.commands, r.unresolved])}`);
+  }
+  for (const text of ['作三角形ABC，AB=5cm', '作三角形ABC，AB=5厘米']) {
+    const r = parser.parse(text);
+    assert((r.commands || []).join(',') === '三角形ABC,AB=5' && !r.hasBlocker,
+      `${text} 应正常识别为 AB=5：${JSON.stringify([r.commands, r.unresolved])}`);
+    const conv = GeoNLActions.toActions(r, { doc: emptyDoc() });
+    assert(GeoNLActions.validate(r, conv.actions, emptyDoc(), {}).ok, `${text} 应通过校验`);
+  }
+});
+
+test('关系词之外的残余字母/数字阻止应用，且与逗号分句写法一致', () => {
+  for (const [one, two] of [
+    ['作三角形ABC的EF', '作三角形ABC，EF'],
+    ['作三角形ABC的3', '作三角形ABC，3'],
+    ['作三角形ABC的AB', '作三角形ABC，AB']
+  ]) {
+    const a = parser.parse(one);
+    const b = parser.parse(two);
+    assert(JSON.stringify(a.commands) === JSON.stringify(b.commands),
+      `${one} 与 ${two} 命令不一致：${JSON.stringify([a.commands, b.commands])}`);
+    assert(JSON.stringify(a.unresolved) === JSON.stringify(b.unresolved),
+      `${one} 与 ${two} 未识别不一致：${JSON.stringify([a.unresolved, b.unresolved])}`);
+    assert(a.hasBlocker === true, `${one} 应阻止应用：${JSON.stringify(a.unresolved)}`);
+  }
+  const ef = parser.parse('作三角形ABC的EF');
+  assert(ef.unresolved[0].text === 'EF' && /未被识别为可执行的几何条件/.test(ef.unresolved[0].reason),
+    JSON.stringify(ef.unresolved));
+  const convEf = GeoNLActions.toActions(ef, { doc: emptyDoc() });
+  assert(convEf.actions.length === 1, JSON.stringify(convEf.actions));
+  assert(!GeoNLActions.validate(ef, convEf.actions, emptyDoc(), {}).ok, '残余字母不应通过校验');
+
+  // 反例：合法运动描述不能被残余字母检测误报
+  const motionCases = [
+    '作三角形ABC，动点P从点A出发沿BC以1cm/s运动',
+    '作三角形ABC，动点P从点A出发沿BC向C运动',
+    '作三角形ABC，动点P从点A出发沿BC以1cm/s的速度运动',
+    '作三角形ABC，动点P从点A出发沿BC运动到点C',
+    '作三角形ABC，动点P从点A出发沿BC以每秒2厘米运动'
+  ];
+  for (const text of motionCases) {
+    const r = parser.parse(text);
+    assert(!r.hasBlocker && !r.hasError, `${text} 不应被误报：${JSON.stringify([r.error, r.unresolved])}`);
+    assert((r.commands || []).join(',') === '三角形ABC,动点P在线段BC上',
+      `${text} 命令异常：${JSON.stringify(r.commands)}`);
+    const conv = GeoNLActions.toActions(r, { doc: emptyDoc() });
+    assert(GeoNLActions.validate(r, conv.actions, emptyDoc(), {}).ok, `${text} 应通过校验：${JSON.stringify(conv.errors)}`);
+  }
+});
+
 console.log('\n' + (failures.length ? `${failures.length} FAILURE(S)` : 'ALL PASS') + `  (${passed} passed)`);
 if (failures.length) {
   failures.forEach((f) => console.error(f.name + '\n' + (f.err && f.err.stack ? f.err.stack : f.err)));

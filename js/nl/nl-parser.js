@@ -236,7 +236,8 @@
 
   function stripConclusions(text) {
     return String(text || '')
-      .replace(/(?:求证|证明)[^;]*(?:;|$)/g, ';')
+      // 连同“求证/证明”前粘连的“并/且/和/与/及”一起移除，避免提示文本留下悬垂连词
+      .replace(/[并并且和与及]*(?:求证|证明)[^;]*(?:;|$)/g, ';')
       .replace(/(?:^|;)求[^;]*(?=;|$)/g, ';');
   }
 
@@ -511,13 +512,45 @@
      * 否则引用点会被当成未定义而在执行期被自动补点。
      */
     const CLAUSE_PREAMBLE = /^(?:如图|见图|已知|如图所示|由题意)[^,;]*$/;
-    const CLAUSE_RELATION = /中点|垂足|交点|连接|⊥|∥|平行|垂直|弦|弧|圆心|半径|直径|∠|=|在[^,;]{0,8}上/;
+    const CLAUSE_RELATION = /中点|中线|中位线|中垂线|垂直平分线|角平分线|高线|高|垂线|垂足|交点|交[A-Z]{2}于|连接|延长线|外接圆|内切圆|⊥|∥|平行|垂直|弦|弧|圆心|半径|直径|∠|=|在[^,;]{0,8}上/;
 
-    function extractDeclarations(clause, bodyAll, absorbed) {
+    /* 半径数值后的尾部：单位（cm/厘米等）当前不支持；紧跟字母（如 2AB）无法判定为半径。
+     * 返回 null 表示后续是已支持条件（等长/等式）或交由残余关系检测统一处理。 */
+    function badRadiusTail(rest) {
+      if (!rest) return null;
+      const tok = /^(?:[A-Z]+|厘米|毫米|分米|公里|米|公分)/.exec(rest);
+      if (!tok) return null;
+      const token = tok[0];
+      const after = rest.slice(token.length);
+      if (after.startsWith('=')) return null;
+      if (LEFTOVER_RELATION_RE.test(rest)) return null;
+      const isUnit = /^(?:CM|MM|DM|KM|M|厘米|毫米|分米|公里|米|公分)$/.test(token);
+      return { token, isUnit };
+    }
+
+    /* 动点“从 P 出发沿 BC …”后面的运动描述（速度/方向/到达点）视为已消费片段，
+     * 避免残余字母检测把“以1cm/s运动”“向C运动”等合法写法误报为未识别条件。 */
+    function motionTailLength(tail) {
+      let rest = tail;
+      let len = 0;
+      for (let guard = 0; guard < 4; guard += 1) {
+        let m = /^以(?:每秒)?[0-9√π./+\-]+(?:CM|MM|DM|KM|M|厘米|毫米|分米|公里|米|公分)?(?:\/S|\/秒|每秒|每S)?(?:的)?(?:速度)?/.exec(rest);
+        if (!m) m = /^向(?:点)?[A-Z](?:运动(?:到(?:点)?[A-Z])?)?/.exec(rest);
+        if (!m) m = /^运动(?:到(?:点)?[A-Z])?/.exec(rest);
+        if (!m) break;
+        len += m[0].length;
+        rest = rest.slice(m[0].length);
+      }
+      return len;
+    }
+
+    function extractDeclarations(clause, bodyAll, absorbed, spans, issues) {
       const out = [];
       let m;
+      const mark = (match) => { if (spans) spans.push([match.index, match.index + match[0].length]); };
       const triRe = /(等腰直角三角形|等边三角形|正三角形|等腰三角形|直角三角形|三角形)([A-Z]{3})/g;
       while ((m = triRe.exec(clause))) {
+        mark(m);
         const names = m[2];
         const isoPair = `${names[0]}${names[1]}=${names[0]}${names[2]}`;
         const isIso = bodyAll.includes(isoPair);
@@ -527,89 +560,212 @@
       }
       const quadRe = /(等腰梯形|直角梯形|平行四边形|长方形|矩形|正方形|菱形|梯形)([A-Z]{4})/g;
       while ((m = quadRe.exec(clause))) {
+        mark(m);
         out.push(`${m[1] === '矩形' ? '长方形' : m[1]}${m[2]}`);
       }
       const dynFromRe = /动点([A-Z])从点?[A-Z]出发.*?沿(?:边|线段)?([A-Z])([A-Z])/g;
-      while ((m = dynFromRe.exec(clause))) out.push(`动点${m[1]}在线段${m[2]}${m[3]}上`);
+      while ((m = dynFromRe.exec(clause))) {
+        mark(m);
+        out.push(`动点${m[1]}在线段${m[2]}${m[3]}上`);
+        const tailStart = m.index + m[0].length;
+        const tailLen = motionTailLength(clause.slice(tailStart));
+        if (tailLen && spans) spans.push([tailStart, tailStart + tailLen]);
+      }
       // “P是AB上一动点 / P是线段AB上一动点 / P是直线AB上一动点”
       const dynOnRe = /([A-Z])是(?:线段|直线|射线|边)?([A-Z])([A-Z])上(?:的)?一动点/g;
-      while ((m = dynOnRe.exec(clause))) out.push(`动点${m[1]}在线段${m[2]}${m[3]}上`);
-      const circleRe = /圆([A-Z])的?半径(?:为|是|=)?([^,;]+)/g;
-      while ((m = circleRe.exec(clause))) out.push(`圆${m[1]}${m[2]}`);
+      while ((m = dynOnRe.exec(clause))) {
+        mark(m);
+        out.push(`动点${m[1]}在线段${m[2]}${m[3]}上`);
+      }
+      // 半径只取数值表达式字符（与定长一致），不能吞掉同分句后续的关系或条件
+      const circleRe = /圆([A-Z])的?半径(?:为|是|=)?([0-9√π./+\-]+)/g;
+      while ((m = circleRe.exec(clause))) {
+        const rest = clause.slice(m.index + m[0].length);
+        const bad = badRadiusTail(rest);
+        mark(m);
+        if (bad) {
+          const tailStart = m.index + m[0].length;
+          if (spans) spans.push([tailStart, tailStart + bad.token.length]);
+          if (issues) {
+            const shown = `${m[2]}${bad.token}`;
+            issues.push({
+              text: shown,
+              reason: bad.isUnit
+                ? `半径单位「${bad.token}」暂不支持，请只写数值（例如：圆O的半径是3）`
+                : `半径表达式「${shown}」无法识别，请写成数值（如 3、3/2、2√3）；若后续是其他条件，请用逗号隔开`,
+              blocking: true
+            });
+          }
+          continue;
+        }
+        out.push(`圆${m[1]}${m[2]}`);
+      }
       const midRe = /(?:点)?([A-Z])(?:是|为)([A-Z])([A-Z])(?:边(?:上)?)?的?中点/g;
-      while ((m = midRe.exec(clause))) out.push(`中点${m[1]}${m[2]}${m[3]}`);
+      while ((m = midRe.exec(clause))) {
+        mark(m);
+        out.push(`中点${m[1]}${m[2]}${m[3]}`);
+      }
       // “点P在线段AB上 / P在直线AB上 / P在射线AB上 / P在BC边上”
-      const onRe = /(?:点)?([A-Z])(?:在|为|是)(线段|直线|射线|边)?([A-Z])([A-Z])(?:边)?上(?:一点)?/g;
+      const onRe = /(?:点)?([A-Z])(?:在|为|是)(线段|直线|射线|边)?([A-Z])([A-Z])(?:边)?上(?!的?(?:高|中点))(?:一点)?/g;
       while ((m = onRe.exec(clause))) {
+        mark(m);
         const kind = m[2] === '直线' ? '直线' : m[2] === '射线' ? '射线' : '线段';
         out.push(`动点${m[1]}在${kind}${m[3]}${m[4]}上`);
       }
       // “垂足E A B C” / “垂足为E，从A向BC作垂线”
       const footRe = /垂足(?:为|是)?([A-Z])(?:从|由)?([A-Z])(?:向|作)?([A-Z])([A-Z])/g;
       while ((m = footRe.exec(clause))) {
+        mark(m);
         out.push(`垂足${m[1]}${m[2]}${m[3]}${m[4]}`);
         out.push(`线段${m[2]}${m[1]}`);
       }
       // “交点P A B C D” / “AB与CD交于点P”
       const interRe = /交点(?:为|是)?([A-Z])([A-Z])([A-Z])([A-Z])([A-Z])/g;
-      while ((m = interRe.exec(clause))) out.push(`交点${m[1]}${m[2]}${m[3]}${m[4]}${m[5]}`);
+      while ((m = interRe.exec(clause))) {
+        mark(m);
+        out.push(`交点${m[1]}${m[2]}${m[3]}${m[4]}${m[5]}`);
+      }
       const crossRe = /([A-Z])([A-Z])与([A-Z])([A-Z])交于(?:点)?([A-Z])/g;
-      while ((m = crossRe.exec(clause))) out.push(`交点${m[5]}${m[1]}${m[2]}${m[3]}${m[4]}`);
+      while ((m = crossRe.exec(clause))) {
+        mark(m);
+        out.push(`交点${m[5]}${m[1]}${m[2]}${m[3]}${m[4]}`);
+      }
       const perpRe = /([A-Z])([A-Z])⊥([A-Z])([A-Z])于([A-Z])/g;
       while ((m = perpRe.exec(clause))) {
+        mark(m);
         out.push(`垂足${m[5]}${m[1]}${m[3]}${m[4]}`);
         out.push(`线段${m[1]}${m[2]}`);
       }
       const perpFootRe = /([A-Z])([A-Z])⊥([A-Z])([A-Z])[,;]?垂足(?:为)?([A-Z])/g;
       while ((m = perpFootRe.exec(clause))) {
+        mark(m);
         out.push(`垂足${m[5]}${m[1]}${m[3]}${m[4]}`);
         out.push(`线段${m[1]}${m[2]}`);
       }
       return out;
     }
 
-    function extractConnectives(clause, absorbed) {
+    function extractConnectives(clause, absorbed, spans) {
       const out = [];
       let m;
+      const mark = (match) => { if (spans) spans.push([match.index, match.index + match[0].length]); };
       const connRe = /连接([A-Z])([A-Z])/g;
-      while ((m = connRe.exec(clause))) out.push(`线段${m[1]}${m[2]}`);
+      while ((m = connRe.exec(clause))) {
+        mark(m);
+        out.push(`线段${m[1]}${m[2]}`);
+      }
       // 先把角度表达式整体剔除，再做等长/定长匹配：
       // ∠ABC=60° 若不剔除，会被 ([A-Z]{2})=数值 读成边长 BC=60。
-      const body = clause.replace(/∠[A-Z]{3}=[^,;]+/g, ' ');
+      // 只剔除到角度值（含可选 °）为止，不能吞掉紧跟其后的 AB=5 等条件。
+      const body = clause.replace(/∠[A-Z]{3}=[0-9.√π/+\-]+°?/g, (x) => ' '.repeat(x.length));
       const eqRe = /([A-Z]{2})=([A-Z]{2})/g;
       while ((m = eqRe.exec(body))) {
+        mark(m);
         if (!absorbed.has(m[0])) out.push(`${m[1]}=${m[2]}`);
       }
-      const lenRe = /([A-Z]{2})=([0-9√π./+\-]+)/g;
+      // 定长在动作层支持后缀 cm/厘米（见 nl-actions 对长度的单位剥离），这里一并消费单位，避免被当成残余字母
+      const lenRe = /([A-Z]{2})=([0-9√π./+\-]+)(?:CM|厘米)?/g;
       while ((m = lenRe.exec(body))) {
+        mark(m);
         if (!absorbed.has(m[0])) out.push(`${m[1]}=${m[2]}`);
       }
       const angRe = /∠([A-Z])([A-Z])([A-Z])=([0-9.]+)°?/g;
-      while ((m = angRe.exec(clause))) out.push(`已知角∠${m[1]}${m[2]}${m[3]}=${m[4]}°`);
+      while ((m = angRe.exec(clause))) {
+        mark(m);
+        out.push(`已知角∠${m[1]}${m[2]}${m[3]}=${m[4]}°`);
+      }
       return out;
     }
 
+    /* 同一分句里“已产出构造”后剩下的未消费关系：不能静默丢弃。
+     * 关系词表与 CLAUSE_RELATION 保持同步，避免“的”字写法与分句写法结论不一致。 */
+    const LEFTOVER_RELATION_RE = /垂直平分线|中垂线|角平分线|中位线|延长线|外接圆|内切圆|高线|中线|垂线|垂足|交点|交[A-Z]{2}于|连接|平行(?!四边形)|垂直|∥|⊥|高|中点|弦|弧|圆心|半径|直径|∠|=|在[^,;]{0,8}上/;
+    const FRAG_HEAD_RE = /^[的地得作画并并且和与及、,;。．.\s]+/;
+    const FRAG_TAIL_RE = /[的地得作画并并且和与及、,;。．.\s]+$/;
+    function maskConsumed(clause, spans) {
+      const chars = clause.split('');
+      for (const [from, to] of spans || []) {
+        const lo = Math.max(0, from);
+        const hi = Math.min(chars.length, to);
+        for (let k = lo; k < hi; k += 1) chars[k] = ' ';
+      }
+      return chars.join('');
+    }
+    function leftoverRelationIssues(clause, spans) {
+      const masked = maskConsumed(clause, spans);
+      const re = new RegExp(LEFTOVER_RELATION_RE.source, 'g');
+      const hits = [];
+      let m;
+      while ((m = re.exec(masked))) hits.push(m.index);
+      const issues = [];
+      const covered = new Array(clause.length).fill(false);
+      if (hits.length) {
+        // 分句里可能出现多个残余关系：逐个按下一个命中/已消费片段边界切出，避免只报第一个
+        const cuts = hits.concat((spans || []).map((s) => s[0]))
+          .filter((x) => Number.isFinite(x))
+          .sort((a, b) => a - b);
+        for (let i = 0; i < hits.length; i += 1) {
+          // 第一个残余关系向前带到上一段已消费内容之后，使“AB⊥CD”这类前置字母进入提示文本
+          let from = hits[i];
+          if (i === 0) {
+            const prior = (spans || []).map((s) => s[1]).filter((e) => Number.isFinite(e) && e < from);
+            if (prior.length) from = Math.max(...prior);
+          }
+          let stop = i + 1 < hits.length ? hits[i + 1] : clause.length;
+          const nextCut = cuts.find((c) => c > hits[i] && c < stop);
+          if (nextCut !== undefined) stop = nextCut;
+          for (let k = from; k < stop; k += 1) covered[k] = true;
+          const frag = clause.slice(from, stop).replace(FRAG_HEAD_RE, '').replace(FRAG_TAIL_RE, '');
+          if (!frag) continue;
+          // 残余关系与“面积/求证”等不支持模式同句时，classifyEmptyClause 会返回 null；
+          // 此时不能把已命中的阻塞关系一并丢弃。
+          const issue = classifyEmptyClause(frag) || {
+            text: frag.replace(/⊥/g, '垂直').replace(/∥/g, '平行'),
+            reason: '该句含几何关系，但没有生成任何构造（表述可能不被支持）'
+          };
+          issues.push({ text: issue.text, reason: issue.reason, blocking: true });
+        }
+      }
+      // 上下文相关的残余检测：关系词之外，仍未被消费/解释的字母或数字（如“的EF”）同样不能静默丢弃；
+      // 合法的运动描述尾部已在抽取阶段作为已消费片段屏蔽，不会在这里被误报。
+      for (let i = 0; i < masked.length; i += 1) {
+        if (covered[i] || !/[A-Z0-9]/.test(masked[i])) continue;
+        let j = i;
+        while (j < masked.length && !covered[j] && /[A-Z0-9]/.test(masked[j])) j += 1;
+        issues.push({
+          text: masked.slice(i, j),
+          reason: '该句未被识别为可执行的几何条件',
+          blocking: true
+        });
+        for (let k = i; k < j; k += 1) covered[k] = true;
+        i = j - 1;
+      }
+      return issues;
+    }
+
     function classifyEmptyClause(clause) {
+      // 展示用文本：normalizeNlText 会把「垂直/平行」折成 ⊥/∥，这里还原成用户原词，避免预览出现符号片段
+      const shown = String(clause || '').replace(/⊥/g, '垂直').replace(/∥/g, '平行');
       if (CLAUSE_PREAMBLE.test(clause)) {
-        return { text: clause, reason: '题干引导语，未参与构造', blocking: false };
+        return { text: shown, reason: '题干引导语，未参与构造', blocking: false };
       }
       if (UNSUPPORTED_PATTERNS.some((p) => p.re.test(clause))) return null;
       if (/∠/.test(clause)) {
-        return { text: clause, reason: '角的顶点或边不完整，无法确定角度条件', blocking: true };
+        return { text: shown, reason: '角的顶点或边不完整，无法确定角度条件', blocking: true };
       }
       if (/∥|平行/.test(clause)) {
-        return { text: clause, reason: '平行关系暂未进入构造计划', blocking: true };
+        return { text: shown, reason: '平行关系暂未进入构造计划', blocking: true };
       }
       if (/⊥/.test(clause)) {
-        return { text: clause, reason: '垂直关系未被识别为垂足构造', blocking: true };
+        return { text: shown, reason: '垂直关系未被识别为垂足构造', blocking: true };
       }
       if (CLAUSE_RELATION.test(clause)) {
-        return { text: clause, reason: '该句含几何关系，但没有生成任何构造（表述可能不被支持）', blocking: true };
+        return { text: shown, reason: '该句含几何关系，但没有生成任何构造（表述可能不被支持）', blocking: true };
       }
       if (/[A-Z]|[0-9]/.test(clause)) {
-        return { text: clause, reason: '该句未被识别为可执行的几何条件', blocking: true };
+        return { text: shown, reason: '该句未被识别为可执行的几何条件', blocking: true };
       }
-      return { text: clause, reason: '该段文字未参与构造', blocking: false };
+      return { text: shown, reason: '该段文字未参与构造', blocking: false };
     }
 
     function parseGenericNl(s) {
@@ -644,21 +800,35 @@
       const clauseCommands = clauses.map(() => []);
       const absorbed = new Set();
 
+      const clauseSpans = clauses.map(() => []);
+      const clausePreIssues = clauses.map(() => []);
       clauses.forEach((clause, i) => {
-        for (const cmd of extractDeclarations(clause, bodyAll, absorbed)) {
+        for (const cmd of extractDeclarations(clause, bodyAll, absorbed, clauseSpans[i], clausePreIssues[i])) {
           clauseCommands[i].push(cmd);
           add(cmd);
         }
       });
       clauses.forEach((clause, i) => {
-        for (const cmd of extractConnectives(clause, absorbed)) {
+        for (const cmd of extractConnectives(clause, absorbed, clauseSpans[i])) {
           clauseCommands[i].push(cmd);
           add(cmd);
         }
       });
 
       clauses.forEach((clause, i) => {
-        if (clauseCommands[i].length) return;
+        if (clausePreIssues[i].length) {
+          // 抽取阶段已判定的问题（如不支持的半径单位/半径表达式）直接阻止，不再降级为普通空分句提示
+          for (const it of clausePreIssues[i]) clauseIssues.push(it);
+          if (clauseCommands[i].length) {
+            for (const leftover of leftoverRelationIssues(clause, clauseSpans[i])) clauseIssues.push(leftover);
+          }
+          return;
+        }
+        if (clauseCommands[i].length) {
+          // 已产出构造的分句同样完整检查：残余的未消费关系必须进入未识别列表并阻止应用
+          for (const leftover of leftoverRelationIssues(clause, clauseSpans[i])) clauseIssues.push(leftover);
+          return;
+        }
         if (absorbed.has(clause)) {
           statements.push({ tone: 'ok', text: `已并入三角形条件：${clause}` });
           return;

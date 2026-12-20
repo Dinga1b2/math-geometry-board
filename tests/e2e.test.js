@@ -1036,6 +1036,156 @@ function assert(cond, message) {
       /未识别内容/.test(blockerPreview) && /切/.test(blockerPreview) &&
       !(await page.locator('#nlApplyBtn').isEnabled()), blockerPreview);
 
+    // 同句残余关系：已识别出三角形后，同一句里剩余的「中线CD」也必须列出并阻止应用（与逗号分句写法一致）
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('作三角形ABC的中线CD。');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const leftoverSame = await page.evaluate(() => ({
+      preview: document.getElementById('nlPreview').textContent.replace(/\s+/g, ' '),
+      enabled: !document.getElementById('nlApplyBtn').disabled
+    }));
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('作三角形ABC，中线CD。');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const leftoverSplit = await page.evaluate(() => ({
+      preview: document.getElementById('nlPreview').textContent.replace(/\s+/g, ' '),
+      enabled: !document.getElementById('nlApplyBtn').disabled
+    }));
+    check('同句残余关系进入未识别并阻止应用（与分句写法一致）',
+      /未识别内容/.test(leftoverSame.preview) && /中线CD/.test(leftoverSame.preview) &&
+      /会阻止应用/.test(leftoverSame.preview) && !leftoverSame.enabled &&
+      !leftoverSplit.enabled && leftoverSame.preview === leftoverSplit.preview,
+      JSON.stringify({ leftoverSame, leftoverSplit }));
+
+    // 边上的高不能再被当成动点；角度后的定长也不能被吞掉
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('在△ABC中，AB=AC，AD是BC边上的高。');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const altHeight = await page.evaluate(() => ({
+      preview: document.getElementById('nlPreview').textContent.replace(/\s+/g, ' '),
+      enabled: !document.getElementById('nlApplyBtn').disabled
+    }));
+    check('边上的高不再被当作动点并阻止应用',
+      /未识别内容/.test(altHeight.preview) && /AD是BC边上的高/.test(altHeight.preview) &&
+      !/动点D/.test(altHeight.preview) && !altHeight.enabled,
+      JSON.stringify(altHeight));
+
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('作三角形ABC，∠ABC=60°AB=5');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const angleLen = await page.evaluate(() => ({
+      preview: document.getElementById('nlPreview').textContent.replace(/\s+/g, ' '),
+      enabled: !document.getElementById('nlApplyBtn').disabled
+    }));
+    check('角度后的定长 AB=5 不再被吞且可应用',
+      angleLen.enabled && /AB=5/.test(angleLen.preview) && !/未识别内容/.test(angleLen.preview),
+      JSON.stringify(angleLen));
+
+    // 半径范围收窄：同分句后续关系不再被吞，多残余关系逐个列出，求证后不残留连词
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('圆O的半径是3AB⊥CD');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const radiusRel = await page.evaluate(() => ({
+      preview: document.getElementById('nlPreview').textContent.replace(/\s+/g, ' '),
+      enabled: !document.getElementById('nlApplyBtn').disabled
+    }));
+    check('圆半径不再吞掉同分句垂直关系并阻止应用',
+      !radiusRel.enabled && /未识别内容/.test(radiusRel.preview) && /AB垂直CD/.test(radiusRel.preview),
+      JSON.stringify(radiusRel));
+
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('作三角形ABC的中线CD并作高BE。');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const multiLeft = await page.evaluate(() => ({
+      preview: document.getElementById('nlPreview').textContent.replace(/\s+/g, ' '),
+      enabled: !document.getElementById('nlApplyBtn').disabled
+    }));
+    check('同分句多个残余关系逐个列出并阻止应用',
+      !multiLeft.enabled && /中线CD/.test(multiLeft.preview) && /高BE/.test(multiLeft.preview) &&
+      /会阻止应用/.test(multiLeft.preview),
+      JSON.stringify(multiLeft));
+
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('作三角形ABC的中线CD并求证BD=CD');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const stripTail = await page.evaluate(() => ({
+      preview: document.getElementById('nlPreview').textContent.replace(/\s+/g, ' '),
+      enabled: !document.getElementById('nlApplyBtn').disabled
+    }));
+    check('求证被剥离后提示文本不残留“并”',
+      !stripTail.enabled && /中线CD该句含几何关系/.test(stripTail.preview) &&
+      !/中线CD并该句含几何关系/.test(stripTail.preview),
+      JSON.stringify(stripTail));
+
+    // 单位与歧义半径必须阻止并明确提示；关系词外的残余字母也要阻止；合法运动描述不受影响
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('圆O的半径是3cm');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const radiusUnit = await page.evaluate(() => ({
+      preview: document.getElementById('nlPreview').textContent.replace(/\s+/g, ' '),
+      enabled: !document.getElementById('nlApplyBtn').disabled
+    }));
+    check('半径单位不支持时阻止应用并给出明确提示',
+      !radiusUnit.enabled && /未识别内容/.test(radiusUnit.preview) && /3CM/.test(radiusUnit.preview) &&
+      /半径单位/.test(radiusUnit.preview) && /会阻止应用/.test(radiusUnit.preview),
+      JSON.stringify(radiusUnit));
+
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('圆O的半径是2AB');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const radiusAmb = await page.evaluate(() => ({
+      preview: document.getElementById('nlPreview').textContent.replace(/\s+/g, ' '),
+      enabled: !document.getElementById('nlApplyBtn').disabled
+    }));
+    check('歧义半径表达式阻止应用并给出明确提示',
+      !radiusAmb.enabled && /未识别内容/.test(radiusAmb.preview) && /2AB/.test(radiusAmb.preview) &&
+      /半径表达式/.test(radiusAmb.preview) && /会阻止应用/.test(radiusAmb.preview),
+      JSON.stringify(radiusAmb));
+
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('作三角形ABC的EF');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const residualLetters = await page.evaluate(() => ({
+      preview: document.getElementById('nlPreview').textContent.replace(/\s+/g, ' '),
+      enabled: !document.getElementById('nlApplyBtn').disabled
+    }));
+    check('关系词之外的残余字母进入未识别并阻止应用',
+      !residualLetters.enabled && /未识别内容/.test(residualLetters.preview) && /EF/.test(residualLetters.preview) &&
+      /会阻止应用/.test(residualLetters.preview),
+      JSON.stringify(residualLetters));
+
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('#nlInput').fill('作三角形ABC，动点P从点A出发沿BC以1cm/s运动');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const motionNl = await page.evaluate(() => ({
+      preview: document.getElementById('nlPreview').textContent.replace(/\s+/g, ' '),
+      enabled: !document.getElementById('nlApplyBtn').disabled
+    }));
+    check('合法运动描述（含速度/单位）不被残余检测误报',
+      motionNl.enabled && !/未识别内容/.test(motionNl.preview),
+      JSON.stringify(motionNl));
+    await page.locator('#nlApplyBtn').click();
+    await page.waitForTimeout(250);
+    const motionApplied = await page.evaluate(() => ({
+      status: document.getElementById('nlStatus').textContent,
+      pType: window.GeoApp.state.points.get('P') && window.GeoApp.state.points.get('P').type,
+      count: window.GeoApp.state.points.size
+    }));
+    check('合法运动描述可完整应用到画布',
+      /已应用/.test(motionApplied.status) && motionApplied.pType === 'onSeg' && motionApplied.count === 4,
+      JSON.stringify(motionApplied));
+
     await page.evaluate(() => window.GeoApp.newProject());
     await page.locator('#nlInput').fill('在△ABC中，AB=5，求阴影面积。');
     await page.locator('#nlParseBtn').click();
