@@ -1,12 +1,19 @@
-# NL2Geometry v2.1.0 交付说明
+# NL2Geometry v2.1.1 交付说明
 
-- 版本：2.1.0
+- 版本：2.1.1
 - 生成日期：2026-12-26
 - 权威源目录：本交付包根目录（与 `DELIVERY.md` 同级）
-- 正式发布包：`release/nl2geometry-v2.1.0.zip`（不入库）
+- 正式发布包：`release/nl2geometry-v2.1.1.zip`（不入库，由 `npm run package` 生成）
 - 运行方式：解压后双击 `index.html`，无需安装、无需联网、无需服务端。
 
-## 1. v2.1.0 变更摘要
+## 1. 版本关系与 v2.1.1 说明
+
+- `v2.1.0` 标签保留在提交 `8736bb441085ba3de7d5f497b78bf9f15fcd45f2`（`release: NL2Geometry v2.1.0`），不移动、不删除。
+- 后续合并提交 `d48672a4f897dc5d673b7dc1959d19ef8e45d915`（`merge: 合并 GitHub 初始提交`）引入了 `LICENSE`（MIT）。
+- `v2.1.1` 是**完整交付版本**：在 `d48672a` 基础上补充根目录 `README.md`、更新 `DELIVERY.md`/`TESTING.md` 并将 `package.json`、`package-lock.json` 版本统一为 `2.1.1`。本文件随 `release: NL2Geometry v2.1.1 delivery` 提交一并进入仓库；最终提交哈希以仓库 `git log -1` 为准。
+- `v2.1.1` 不改变几何求解、验证、ActionEngine、工具箱或界面功能代码；功能与缺陷修复内容与 `v2.1.0` 相同。
+
+### v2.1.0 引入的功能与修复（v2.1.1 完整包含）
 
 本版本在 v2.0.0 工程基线与 Phase A–D1.2 之上，重点完成可视化工具箱及其发布前安全/一致性修复：
 
@@ -30,12 +37,19 @@
 - **开发依赖**：仅 `playwright-core@1.65.2`（测试复用本机 Microsoft Edge，不下载 Chromium）。
 - **Python（仅测试导出的绘图程序）**：Python >= 3.9 且安装 `requirements.txt` 中的 `matplotlib>=3.5,<4`；详见 `TESTING.md`。
 
-## 3. Git 与发布产物基线
+## 3. 源码基线与发布流程
 
-- 仓库：`math-geometry-board/.git`，分支 `main`，当前 HEAD `103a4b8`。
-- v2.1.0 变更在当前工作树中（包含新增 `js/toolbox/toolbox.js`、`tests/toolbox.test.js`、`tests/toolbox-perf.js` 及多处安全/校验修改）。
-- 正式发布流程：提交全部变更（确保 `git status` 干净）→ `npm run package` → `npm run verify:package`。
-  `package-release.js` 默认拒绝脏树；本轮发布准备在未提交工作树上按该脚本的 `--allow-dirty` 临时验证模式生成与校验，正式分发前仍应先提交并重新执行干净树打包。
+- 仓库：`math-geometry-board/.git`，分支 `main`。
+- 历史基线：
+  - `v2.1.0` 标签：`8736bb4`（`release: NL2Geometry v2.1.0`）；
+  - `d48672a`（`merge: 合并 GitHub 初始提交`，引入 `LICENSE`）；
+  - `v2.1.1` 交付提交（含 `README.md`、本 `DELIVERY.md`、`TESTING.md` 更新与版本号 `2.1.1`）。
+- 正式发布流程（必须在已提交的干净工作树执行）：
+  1. 确认 `git status --porcelain` 为空；
+  2. `npm test`；
+  3. `npm run package`（工作树不干净会中止，不使用 `--allow-dirty`）；
+  4. `npm run verify:package`；
+  5. 核对 `release/nl2geometry-v2.1.1.sha256.txt` 与 ZIP 实际 SHA-256。
 
 ## 4. 发布包
 
@@ -44,19 +58,19 @@ npm run package          # 生成 ZIP 与 .sha256.txt（工作树不干净会直
 npm run verify:package   # 解压正式 ZIP，逐文件与源码比对 SHA-256
 ```
 
-- 脚本只打包源码与文档（排除 `node_modules/`、`.git/`、`release/`、`.venv/`、`__pycache__/` 等），按 ZIP 规范使用正斜杠路径。
+- 脚本只打包源码与文档（排除 `node_modules/`、`.git/`、`release/`、`.venv/`、`__pycache__/`、`.tmp/`、`coverage/` 等），按 ZIP 规范使用正斜杠路径。
 - 可复现构建：条目按码位序排列，条目时间取 `SOURCE_DATE_EPOCH`（UTC，未设置时为固定值 `1980-01-01T00:00:00Z`），压缩参数显式固定，不写入额外字段与注释。
 - 需要以提交时间作为条目时间时：
   `SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) npm run package`
-- 校验和文件为 `release/nl2geometry-v2.1.0.sha256.txt`（放在包外，避免自指）。
+- 校验和文件为 `release/nl2geometry-v2.1.1.sha256.txt`（放在包外，避免自指）。
 
-## 5. 包内文件清单（57 个文件，不含 `node_modules` / `.git`）
+## 5. 包内文件清单（59 个文件，不含 `node_modules` / `.git`）
 
 ```text
-nl2geometry-v2.1.0/
+nl2geometry-v2.1.1/
 ├── index.html                  单页入口，file:// 直接运行
 ├── css/style.css
-├── js/                         22 个模块
+├── js/                         21 个模块
 │   ├── app.js                   UI、画布、事件、校验与载入事务、应用状态
 │   ├── app/{ui-meta,presets,exact-number}.js
 │   ├── core/{geo-core,geometry-solver,geometry-validator,action-schema,action-engine,dsl}.js
@@ -77,11 +91,14 @@ nl2geometry-v2.1.0/
 ├── tools/{package-release.js,verify-package.js}
 ├── package.json / package-lock.json
 ├── requirements.txt
+├── README.md
+├── LICENSE
 ├── TESTING.md
 ├── DELIVERY.md
 ├── .npmrc / .gitignore
 ```
 
+文件分布：根目录与样式 11 个（含 `index.html`、`css/style.css`、`README.md`、`LICENSE` 及配置文件/文档）、`js/` 21 个、`tests/` 25 个、`tools/` 2 个，合计 **59** 个。
 `index.html` 共引用 21 个脚本 + 1 个样式表，全部位于包内且无未引用 JS。
 
 ## 6. 测试结果（2026-12-26 实测）
@@ -100,7 +117,7 @@ nl2geometry-v2.1.0/
 
 发布校验：
 
-- `npm run verify:package`：包内 57 个文件与源码逐文件 SHA-256 一致，校验和文件与 ZIP 一致，退出码 0。
+- `npm run verify:package`：包内 **59** 个文件与源码逐文件 SHA-256 一致，校验和文件与 ZIP 一致，退出码 0。
 - 解压后 `file://` 冒烟：页面加载、核心几何构造、特殊形状、工具箱预览/确认、项目保存/载入、无控制台错误、无外部网络请求。
 
 ## 7. 架构
@@ -124,4 +141,4 @@ nl2geometry-v2.1.0/
 - 渲染层颜色输出依赖载入/`setColor` 归一化后的合法十六进制状态，而非模板层逐处转义。
 - `app.js` 约 1 万行未拆分；`js/doc/handout.js` 含第二套几何原语（与 `geo-core.js` 分叉风险）；拖动验证仍为固定节流。
 - 浏览器 E2E 依赖 Windows + Microsoft Edge，尚无 CI 配置；`tests/toolbox-perf.js` 为手工性能脚本，未纳入断言阈值。
-- 旧版本 `release/nl2geometry-v2.0.0.zip` 与 `nl2geometry-final.zip` 均非 v2.1.0，不应分发。
+- 旧版本 `release/nl2geometry-v2.1.0.zip`、`release/nl2geometry-v2.0.0.zip` 及 `nl2geometry-final.zip` 均非 v2.1.1，不应分发。

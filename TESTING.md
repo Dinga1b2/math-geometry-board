@@ -121,7 +121,7 @@ DSL 集成：missing（开发依赖 playwright-core 未安装）— 修复：在
   自动保存卸载落盘、颜色/条件 meta/marks+extraAngles 校验、movePoint patch 校验。
 - 真实浏览器中的创建、拖动、撤销、重做、保存、刷新恢复、导入导出、Python 与讲义导出。
 
-## 最近一次完整验证（2026-12-26，v2.1.0 发布准备）
+## 最近一次完整验证（2026-12-26，v2.1.1 交付准备）
 
 - Python 环境检查：pass（Python 3.13.2 / matplotlib 3.10.8 / 中文字体可用）。
 - 单元测试：18 个套件全部通过（237 条断言，0 失败）。
@@ -129,4 +129,4 @@ DSL 集成：missing（开发依赖 playwright-core 未安装）— 修复：在
 - 浏览器 E2E：340 条断言全部通过，无控制台/脚本错误。
 - Python 语法检查与独立运行（Agg）：pass。
 - `npm test` 退出码 0。
-- 发布包：`npm run verify:package` 校验通过（57 个源码文件与 ZIP 逐文件 SHA-256 一致）。
+- 发布包：`npm run package` 生成 `release/nl2geometry-v2.1.1.zip`（59 个文件，含 `README.md`、`LICENSE`、`DELIVERY.md`），`npm run verify:package` 校验通过（59 个文件与 ZIP 逐文件 SHA-256 一致，`.sha256.txt` 与 ZIP 一致）。
