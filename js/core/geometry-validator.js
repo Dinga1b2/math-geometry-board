@@ -305,6 +305,20 @@
       return;
     }
     if (options.strictRange === false) return;
+    // 垂足范围语义优先看显式 scope：
+    // - 'line'：到无限直线的垂足，即使文档里存在同名线段也不限制范围；
+    // - 'segment'：显式要求垂足落在线段 [0,1] 内（不依赖是否另有线段图形对象）；
+    // - 缺省：旧文档/手工文档，沿用按图形对象推断的历史兼容规则。
+    const explicitScope = (point.params && point.params.scope) || point.scope;
+    if (explicitScope === 'line') return;
+    if (explicitScope === 'segment') {
+      if (!inRange(foot.t, 'segment')) {
+        push(result(STATUS.CONFLICT, LEVEL.ERROR, 'FOOT_OUT_OF_RANGE',
+          `垂足 ${point.name} 落在要求范围内的线段 ${a}${b} 之外`,
+          [point.name, from, a, b]));
+      }
+      return;
+    }
     const kind = shapeKindForPair(a, b, shapes);
     if (!inRange(foot.t, kind)) {
       push(result(STATUS.CONFLICT, LEVEL.ERROR, 'FOOT_OUT_OF_RANGE',

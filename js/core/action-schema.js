@@ -21,6 +21,15 @@
     'rectangle', 'square', 'parallelogram', 'rhombus',
     'trapezoid', 'rightTrapezoid', 'isoscelesTrapezoid'
   ];
+  const MOVE_PATCH_KEYS = new Set([
+    'name', 'type', 'color', 'manual', 'exactX', 'exactY',
+    'x', 'y', 't', 'theta', 'radius', 'angle', 'r', 'phi', 'h', 'k', 'sign', 'side', 'distance',
+    'a', 'b', 'c', 'd', 'center', 'v', 'p', 'from'
+  ]);
+  const MOVE_PATCH_NUMERIC_KEYS = [
+    'x', 'y', 't', 'theta', 'radius', 'angle', 'r', 'phi', 'h', 'k', 'sign', 'side', 'distance'
+  ];
+  const MOVE_PATCH_REF_KEYS = ['a', 'b', 'c', 'd', 'center', 'v', 'p', 'from'];
 
   function upper(name) {
     return typeof name === 'string' ? name.toUpperCase() : '';
@@ -282,6 +291,10 @@
           if (err) return { ok: false, error: err };
         }
         if (upper(action.a) === upper(action.b)) return { ok: false, error: '垂足所在的直线需要两个不同的点' };
+        if (action.scope !== undefined && action.scope !== null &&
+          action.scope !== 'line' && action.scope !== 'segment') {
+          return { ok: false, error: '垂足范围语义 scope 必须是 line 或 segment' };
+        }
         if (strict && hasPoint(ctx, action.name)) return { ok: false, error: `点 ${upper(action.name)} 已存在` };
         err = requirePoints(ctx, [action.from, action.a, action.b], strict, '垂足');
         if (err) return { ok: false, error: err };
@@ -451,8 +464,64 @@
       case 'movePoint': {
         err = requireName(action, 'name');
         if (err) return { ok: false, error: err };
-        if (!action.patch || typeof action.patch !== 'object') return { ok: false, error: '缺少点位置数据' };
-        if (strict && !hasPoint(ctx, action.name)) return { ok: false, error: `点 ${upper(action.name)} 不存在` };
+        const patch = action.patch;
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+          return { ok: false, error: '缺少点位置数据' };
+        }
+        if (strict && !hasPoint(ctx, action.name)) {
+          return { ok: false, error: `点 ${upper(action.name)} 不存在` };
+        }
+        for (const key of Object.keys(patch)) {
+          if (!MOVE_PATCH_KEYS.has(key)) {
+            return { ok: false, error: `点位置数据包含不支持的字段：${key}` };
+          }
+        }
+        if (patch.name !== undefined && upper(patch.name) !== upper(action.name)) {
+          return { ok: false, error: 'movePoint 不能修改点名称' };
+        }
+        const existingType = ctx.points.get(upper(action.name));
+        if (patch.type !== undefined) {
+          if (typeof patch.type !== 'string' || !patch.type) return { ok: false, error: '点类型不合法' };
+          if (strict && existingType && patch.type !== existingType) {
+            return { ok: false, error: 'movePoint 不能修改点类型' };
+          }
+        }
+        if ((patch.x !== undefined || patch.y !== undefined) &&
+          (patch.x === undefined || patch.y === undefined)) {
+          return { ok: false, error: 'movePoint 的 x 与 y 必须同时提供' };
+        }
+        for (const key of MOVE_PATCH_NUMERIC_KEYS) {
+          if (patch[key] === undefined) continue;
+          if (!finite(patch[key])) return { ok: false, error: `点参数 ${key} 必须为有限数值` };
+          if ((key === 'radius' || key === 'r' || key === 'distance') && !(patch[key] > 0)) {
+            return { ok: false, error: `点参数 ${key} 必须大于 0` };
+          }
+        }
+        for (const key of MOVE_PATCH_REF_KEYS) {
+          if (patch[key] === undefined) continue;
+          if (typeof patch[key] !== 'string' || !validName(patch[key])) {
+            return { ok: false, error: `点位置数据的引用 ${key} 必须为合法的单字母点名` };
+          }
+          if (upper(patch[key]) === upper(action.name)) {
+            return { ok: false, error: '点不能引用自身' };
+          }
+          if (strict && !hasPoint(ctx, patch[key])) {
+            return { ok: false, error: `点位置数据的引用${key} 引用了不存在的点 ${upper(patch[key])}` };
+          }
+        }
+        if (patch.manual !== undefined && typeof patch.manual !== 'boolean') {
+          return { ok: false, error: '点位置数据的 manual 必须为布尔值' };
+        }
+        if (patch.color !== undefined && typeof patch.color !== 'string') {
+          return { ok: false, error: '点位置数据的颜色必须为字符串' };
+        }
+        for (const key of ['exactX', 'exactY']) {
+          if (patch[key] !== undefined &&
+            typeof patch[key] !== 'string' &&
+            !(typeof patch[key] === 'number' && Number.isFinite(patch[key]))) {
+            return { ok: false, error: `点位置数据的 ${key} 必须为字符串或有限数值` };
+          }
+        }
         return { ok: true };
       }
 

@@ -138,5 +138,36 @@ test('角度断言要求三个已有点且不自动补点', () => {
   assert(!res.ok && /三个不同的点/.test(messages(res)), messages(res));
 });
 
+test('createFoot 的 scope 仅允许 line/segment', () => {
+  const base = { type: 'createFoot', name: 'C', from: 'A', a: 'B', b: 'O' };
+  let res = Schema.validateBatch([base], context());
+  assert(res.ok, messages(res));
+  res = Schema.validateBatch([Object.assign({}, base, { scope: 'line' })], context());
+  assert(res.ok, messages(res));
+  res = Schema.validateBatch([Object.assign({}, base, { scope: 'segment' })], context());
+  assert(res.ok, messages(res));
+  res = Schema.validateBatch([Object.assign({}, base, { scope: 'ray' })], context());
+  assert(!res.ok && /scope 必须是 line 或 segment/.test(messages(res)), messages(res));
+});
+
+test('movePoint patch 校验：仅允许移动字段、有限数值与合法引用', () => {
+  let res = Schema.validateBatch([
+    { type: 'movePoint', name: 'A', patch: { x: 2, y: 3, exactX: '2', exactY: '3' } }
+  ], context());
+  assert(res.ok, messages(res));
+  res = Schema.validateBatch([{ type: 'movePoint', name: 'A', patch: { x: NaN, y: 0 } }], context());
+  assert(!res.ok && /有限数值/.test(messages(res)), messages(res));
+  res = Schema.validateBatch([{ type: 'movePoint', name: 'A', patch: { x: 1, y: 2, type: 'free' } }], context());
+  assert(!res.ok && /不能修改点类型/.test(messages(res)), messages(res));
+  res = Schema.validateBatch([{ type: 'movePoint', name: 'A', patch: { x: 1, y: 2, evil: 1 } }], context());
+  assert(!res.ok && /不支持的字段/.test(messages(res)), messages(res));
+  res = Schema.validateBatch([{ type: 'movePoint', name: 'A', patch: { x: 1 } }], context());
+  assert(!res.ok && /x 与 y 必须同时提供/.test(messages(res)), messages(res));
+  res = Schema.validateBatch([{ type: 'movePoint', name: 'A', patch: { x: 1, y: 2, a: 'A' } }], context());
+  assert(!res.ok && /不能引用自身/.test(messages(res)), messages(res));
+  res = Schema.validateBatch([{ type: 'movePoint', name: 'A', patch: { x: 1, y: 2, radius: -1 } }], context());
+  assert(!res.ok && /大于 0/.test(messages(res)), messages(res));
+});
+
 console.log(failures.length ? '\n' + failures.length + ' FAILURE(S)' : '\nALL PASS  (' + passed + ' passed)');
 if (failures.length) process.exit(1);

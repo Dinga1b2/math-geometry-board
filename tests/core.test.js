@@ -487,6 +487,229 @@ test('Python 代码生成：依赖顺序与独立运行', () => {
   }
 });
 
+/* ---------------- 项目载入统一校验 ---------------- */
+
+test('项目载入统一校验：快照结构语义、非法类型/引用/数值与 document 一致性', () => {
+  const state = sampleState();
+  const snap = GeoCore.serializeState(state);
+  const errorsOf = (list) => list.filter((x) => x.level === 'error').map((x) => x.message);
+  assert(errorsOf(GeoCore.validateSnapshot(snap)).length === 0,
+    JSON.stringify(errorsOf(GeoCore.validateSnapshot(snap))));
+  const copy = () => JSON.parse(JSON.stringify(snap));
+
+  let bad = copy();
+  bad.points[0].type = 'unknownType';
+  assert(errorsOf(GeoCore.validateSnapshot(bad)).some((m) => /类型不合法/.test(m)), '应拒绝未知点类型');
+
+  bad = copy();
+  bad.shapes[0].a = 'Z';
+  assert(errorsOf(GeoCore.validateSnapshot(bad)).some((m) => /不存在的点/.test(m)), '应拒绝悬空引用');
+
+  bad = copy();
+  bad.conditions.push({ id: 'bad1', kind: 'length', a: 'A', b: 'B', value: -1 });
+  assert(errorsOf(GeoCore.validateSnapshot(bad)).some((m) => /长度必须/.test(m)), '应拒绝负长度条件');
+
+  bad = copy();
+  bad.conditions.push({ id: 'bad2', kind: 'angle', a: 'A', v: 'B', b: 'C', value: 200 });
+  assert(errorsOf(GeoCore.validateSnapshot(bad)).some((m) => /角度必须/.test(m)), '应拒绝非法角度');
+
+  bad = copy();
+  bad.conditions.push({ id: 'bad3', kind: 'bogus', a: 'A', b: 'B' });
+  assert(errorsOf(GeoCore.validateSnapshot(bad)).some((m) => /类型不合法/.test(m)), '应拒绝非法条件类型');
+
+  bad = copy();
+  bad.points[0].x = NaN;
+  assert(errorsOf(GeoCore.validateSnapshot(bad)).some((m) => /有限数值/.test(m)), '应拒绝非有限坐标');
+
+  bad = copy();
+  bad.shapes.push({ id: 'sBad', type: 'circle', center: 'A', r: -2 });
+  assert(errorsOf(GeoCore.validateSnapshot(bad)).some((m) => /半径必须/.test(m)), '应拒绝非法半径');
+
+  bad = copy();
+  bad.points.push({ name: 'F', type: 'mid', a: 'G', b: 'A' });
+  bad.points.push({ name: 'G', type: 'mid', a: 'F', b: 'B' });
+  assert(errorsOf(GeoCore.validateSnapshot(bad)).some((m) => /循环/.test(m)), '应拒绝循环依赖');
+
+  const doc = GeoCore.toDocument(state, { name: '样例' });
+  assert(errorsOf(GeoCore.validateDocument(doc)).length === 0,
+    JSON.stringify(errorsOf(GeoCore.validateDocument(doc))));
+  assert(errorsOf(GeoCore.compareDocumentSnapshot(doc, snap)).length === 0);
+
+  const shifted = copy();
+  shifted.points[0].x += 5;
+  assert(errorsOf(GeoCore.compareDocumentSnapshot(doc, shifted)).some((m) => /不一致/.test(m)),
+    '内容不同的 document 与 snapshot 应判不一致');
+
+  const badDoc = JSON.parse(JSON.stringify(doc));
+  badDoc.objects[0].pointType = 'bogus';
+  assert(errorsOf(GeoCore.validateDocument(badDoc)).some((m) => /类型不合法/.test(m)),
+    '文档校验应拒绝未知点类型');
+  const badDoc2 = JSON.parse(JSON.stringify(doc));
+  badDoc2.constraints.push({ id: 'k:k9', type: 'distance', refs: ['p:A', 'p:B'], value: -3 });
+  assert(errorsOf(GeoCore.validateDocument(badDoc2)).some((m) => /长度必须/.test(m)),
+    '文档校验应拒绝负长度约束');
+});
+
+test('documentToSnapshot 显式映射规范约束（无 legacy 字段）且颜色字段校验拒绝注入', () => {
+  const pt = (name, x, y) => ({ id: 'p:' + name, kind: 'point', name, pointType: 'fixed', refs: {}, params: { x, y }, color: '#111111' });
+  const doc = {
+    version: '2.0.0',
+    objects: [
+      pt('A', 0, 0), pt('B', 4, 0), pt('C', 0, 3), pt('D', 4, 3), pt('O', 2, 1.5),
+      { id: 's:s1', kind: 'shape', shapeType: 'circle', refs: { center: 'p:O' }, params: { radius: 4 }, color: '#111111' }
+    ],
+    constraints: [
+      { id: 'k:k1', objectId: '1', type: 'given-distance', refs: ['p:A', 'p:B'], value: 4, exact: '4' },
+      { id: 'k:k2', objectId: '2', type: 'right-angle', refs: ['p:B', 'p:A', 'p:C'], value: 90 },
+      { id: 'k:k3', objectId: '3', type: 'equal-arc', refs: ['p:A', 'p:B', 'p:C', 'p:D'], center: 'p:O' },
+      { id: 'k:k4', objectId: '4', type: 'parallel', refs: ['p:A', 'p:B', 'p:C', 'p:D'] },
+      { id: 'k:k5', objectId: '5', type: 'perpendicular', refs: ['p:A', 'p:B', 'p:C', 'p:D'] }
+    ],
+    constructions: [],
+    settings: {},
+    view: { cx: 0, cy: 0, scale: 60 },
+    metadata: { name: '无 legacy 约束' }
+  };
+  const issues = GeoCore.validateDocument(doc).filter((x) => x.level === 'error');
+  assert(issues.length === 0, JSON.stringify(issues));
+  const snap = GeoCore.documentToSnapshot(doc);
+  const kinds = snap.conditions.map((c) => c.kind);
+  assert(kinds.join(',') === 'givenLength,rightAngle,equalArc,parallel,perpendicular', kinds.join(','));
+  const givenLength = snap.conditions[0];
+  const equalArc = snap.conditions[2];
+  const parallel = snap.conditions[3];
+  assert(givenLength.a === 'A' && givenLength.b === 'B' && givenLength.value === 4 && givenLength.exact === '4',
+    JSON.stringify(givenLength));
+  assert(equalArc.a === 'A' && equalArc.b === 'B' && equalArc.c === 'C' && equalArc.d === 'D' &&
+    equalArc.center === 'O' && equalArc.circleId === 's1', JSON.stringify(equalArc));
+  assert(parallel.a === 'A' && parallel.b === 'B' && parallel.c === 'C' && parallel.d === 'D', JSON.stringify(parallel));
+  const snapErrors = GeoCore.validateSnapshot(snap).filter((x) => x.level === 'error');
+  assert(snapErrors.length === 0, JSON.stringify(snapErrors));
+
+  // 颜色字段注入/非法颜色：document 与 snapshot 均拒绝，合法颜色仍通过
+  const evil = 'red"><img src=x onerror="window.__xss=1">';
+  const badDoc = JSON.parse(JSON.stringify(doc));
+  badDoc.objects[0].color = evil;
+  assert(GeoCore.validateDocument(badDoc).filter((x) => x.level === 'error')
+    .some((x) => /颜色.*不合法/.test(x.message)), 'document 非法颜色应被拒绝');
+  const badSnap = JSON.parse(JSON.stringify(snap));
+  badSnap.points[0].color = evil;
+  assert(GeoCore.validateSnapshot(badSnap).filter((x) => x.level === 'error')
+    .some((x) => /颜色.*不合法/.test(x.message)), 'snapshot 非法颜色应被拒绝');
+  const goodSnap = JSON.parse(JSON.stringify(snap));
+  goodSnap.points[0].color = '#ABCDEF';
+  assert(GeoCore.validateSnapshot(goodSnap).filter((x) => x.level === 'error').length === 0,
+    '合法十六进制颜色应通过');
+});
+
+test('documentToSnapshot 以规范字段为准，陈旧 legacy 不覆盖几何语义；畸形 marks/extraAngles 被拒绝', () => {
+  const pt = (name, x, y) => ({ id: 'p:' + name, kind: 'point', name, pointType: 'fixed', refs: {}, params: { x, y }, color: '#111111' });
+  const doc = {
+    version: '2.0.0',
+    objects: [pt('A', 0, 0), pt('B', 5, 0)],
+    constraints: [
+      {
+        id: 'k:k1', objectId: 'c1', type: 'distance', refs: ['p:A', 'p:B'], value: 5, exact: '5',
+        legacy: { id: 'c1', kind: 'length', a: 'A', b: 'B', value: 3, exact: '3', points: ['B'] }
+      }
+    ],
+    constructions: [],
+    settings: {},
+    view: { cx: 0, cy: 0, scale: 50 },
+    metadata: { name: 'legacy-stale' }
+  };
+  const snap = GeoCore.documentToSnapshot(doc);
+  assert(snap.conditions.length === 1 && snap.conditions[0].kind === 'length' &&
+    snap.conditions[0].value === 5 && snap.conditions[0].exact === '5',
+  JSON.stringify(snap.conditions));
+
+  const errorsOf = (list) => list.filter((x) => x.level === 'error').map((x) => x.message);
+  const state = sampleState();
+  const base = GeoCore.serializeState(state);
+  let bad = JSON.parse(JSON.stringify(base));
+  bad.marks = { lengths: [123, null], angles: ['x'], lengthExact: [{}] };
+  assert(errorsOf(GeoCore.validateSnapshot(bad)).some((m) => /marks\.lengths/.test(m)), '畸形 marks 应被拒绝');
+  bad = JSON.parse(JSON.stringify(base));
+  bad.extraAngles = [['bad', null], [1]];
+  const extraErrors = errorsOf(GeoCore.validateSnapshot(bad));
+  assert(extraErrors.some((m) => /extraAngles\[0\]/.test(m)) &&
+    extraErrors.some((m) => /extraAngles\[1\]/.test(m)), JSON.stringify(extraErrors));
+  bad = JSON.parse(JSON.stringify(base));
+  bad.extraAngles = [['key', { v: 'A', a: 'Z', b: 'B' }]];
+  assert(errorsOf(GeoCore.validateSnapshot(bad)).some((m) => /extraAngles\[0\].*不存在的点/.test(m)),
+    'extraAngles 悬空引用应被拒绝');
+});
+
+test('特殊 shapeType 文档迁移与 shape 条件 meta 结构校验', () => {
+  const errorsOf = (list) => list.filter((x) => x.level === 'error').map((x) => x.message);
+  const pt = (name, x, y) => ({ id: 'p:' + name, kind: 'point', name, pointType: 'fixed', refs: {}, params: { x, y }, color: '#111111' });
+  const specialDoc = {
+    version: '2.0.0',
+    objects: [
+      pt('A', 0, 0), pt('B', 4, 0), pt('C', 4, 3), pt('D', 0, 3),
+      { id: 's:s1', kind: 'shape', shapeType: 'rectangle', refs: { points: ['p:A', 'p:B', 'p:C', 'p:D'] }, params: {}, color: '#111111' }
+    ],
+    constraints: [], constructions: [], settings: {}, view: { cx: 0, cy: 0, scale: 50 }, metadata: { name: 'special' }
+  };
+  assert(errorsOf(GeoCore.validateDocument(specialDoc)).length === 0,
+    JSON.stringify(errorsOf(GeoCore.validateDocument(specialDoc))));
+  const specialSnap = GeoCore.documentToSnapshot(specialDoc);
+  assert(specialSnap.shapes.length === 1 && specialSnap.shapes[0].type === 'polygon' &&
+    specialSnap.shapes[0].shapeType === 'rectangle' &&
+    JSON.stringify(specialSnap.shapes[0].pts) === JSON.stringify(['A', 'B', 'C', 'D']),
+  JSON.stringify(specialSnap.shapes));
+  assert(errorsOf(GeoCore.validateSnapshot(specialSnap)).length === 0,
+    JSON.stringify(errorsOf(GeoCore.validateSnapshot(specialSnap))));
+  assert(errorsOf(GeoCore.compareDocumentSnapshot(specialDoc, specialSnap)).length === 0);
+
+  // shape 条件 meta 校验：合法结构通过，缺失/null 兼容；错误类型/嵌套/引用拒绝
+  const validSnap = {
+    points: [
+      { name: 'A', type: 'fixed', x: 0, y: 0, color: '#111111' },
+      { name: 'B', type: 'fixed', x: 4, y: 0, color: '#111111' },
+      { name: 'C', type: 'fixed', x: 4, y: 3, color: '#111111' },
+      { name: 'D', type: 'fixed', x: 0, y: 3, color: '#111111' },
+      { name: 'E', type: 'fixed', x: 9, y: 9, color: '#111111' }
+    ],
+    shapes: [], conditions: [{
+      id: 'c1', kind: 'shape', shapeType: 'rectangle', pts: ['A', 'B', 'C', 'D'], points: [],
+      meta: {
+        rightAngles: ['A', 'B', 'C', 'D'],
+        equalSides: [['A', 'B'], ['C', 'D']],
+        parallelPairs: [[['A', 'B'], ['C', 'D']], [['A', 'D'], ['B', 'C']]]
+      }
+    }],
+    marks: { lengths: [], angles: [], lengthExact: [] }, extraAngles: []
+  };
+  assert(errorsOf(GeoCore.validateSnapshot(validSnap)).length === 0,
+    JSON.stringify(errorsOf(GeoCore.validateSnapshot(validSnap))));
+  const missingMeta = JSON.parse(JSON.stringify(validSnap));
+  delete missingMeta.conditions[0].meta;
+  assert(errorsOf(GeoCore.validateSnapshot(missingMeta)).length === 0, '缺少 meta 应兼容');
+  const nullMeta = JSON.parse(JSON.stringify(validSnap));
+  nullMeta.conditions[0].meta = null;
+  assert(errorsOf(GeoCore.validateSnapshot(nullMeta)).length === 0, 'meta 为 null 应兼容');
+
+  const badMetas = [
+    'bad-meta',
+    { rightAngles: 123 },
+    { rightAngles: ['Z'] },
+    { rightAngles: ['E'] },
+    { equalSides: [['A']] },
+    { equalSides: [['A', 'Z']] },
+    { equalSides: ['AB'] },
+    { parallelPairs: [['A', 'B']] },
+    { parallelPairs: [[['A', 'B'], ['C', 'Z']]] },
+    { parallelPairs: [[['A', 'B'], ['C', 'E']]] }
+  ];
+  for (const meta of badMetas) {
+    const bad = JSON.parse(JSON.stringify(validSnap));
+    bad.conditions[0].meta = meta;
+    assert(errorsOf(GeoCore.validateSnapshot(bad)).some((m) => /meta/.test(m)),
+      '非法 meta 应被拒绝：' + JSON.stringify(meta));
+  }
+});
+
 /* ---------------- 汇总 ---------------- */
 
 console.log('\n' + (failures.length ? `${failures.length} FAILURE(S)` : 'ALL PASS') + `  (${passed} passed)`);

@@ -869,6 +869,7 @@
 
   function setCreateMode(mode) {
     const next = state.create.mode === mode ? null : mode;
+    if (next && toolboxSession) dropToolboxSession(false);
     state.create = { mode: next, points: [], center: null, pointer: null };
     state.hoverVertex = null;
     state.snapHint = null;
@@ -2368,7 +2369,7 @@
     };
   }
 
-  function addPerpendicularFoot(foot, from, lineA, lineB) {
+  function addPerpendicularFoot(foot, from, lineA, lineB, scope) {
     if ([foot, from, lineA, lineB].some((n) => !/^[A-Z]$/.test(n))) {
       return { error: '垂足命令需要四个点名，例如 垂足EDAB' };
     }
@@ -2383,16 +2384,25 @@
     const A = pos.get(lineA);
     const B = pos.get(lineB);
     if (!P || !A || !B) return { error: '垂足构造的点暂时无法确定' };
-    if (!window.GeoCore.footOfPerpendicular(P, A, B)) {
+    const footPoint = window.GeoCore.footOfPerpendicular(P, A, B);
+    if (!footPoint) {
       return { error: '直线两个端点不能重合' };
     }
-    const lineRef = lineA === foot ? lineB : lineA;
+    // 起点本身在直线上时垂足与起点重合：再生成垂足/线段会得到零长度退化对象
+    if (Math.hypot(footPoint.x - P.x, footPoint.y - P.y) <= 1e-7) {
+      return { error: `点 ${from} 已在直线 ${lineA}${lineB} 上，垂足与起点重合，无法生成非退化垂足` };
+    }
+    // 按坐标（而非点名）判断垂足是否与端点重合：
+    // 若重合在 lineA 上，直角条件改用 lineB 作角臂；重合在 lineB 上仍用 lineA，避免顶点与角臂端点重合。
+    const atA = Math.hypot(footPoint.x - A.x, footPoint.y - A.y) <= 1e-7;
+    const arm = atA ? lineB : lineA;
+    const resolvedScope = scope === 'segment' ? 'segment' : 'line';
     state.points.set(foot, {
-      name: foot, type: 'foot', from, a: lineA, b: lineB, color: DEFAULT_COLOR
+      name: foot, type: 'foot', from, a: lineA, b: lineB, scope: resolvedScope, color: DEFAULT_COLOR
     });
     markBatchCreated(foot);
     addConditionRecord({
-      kind: 'rightAngle', v: foot, a: from, b: lineRef,
+      kind: 'rightAngle', v: foot, a: from, b: arm,
       label: `${from}${foot}⊥${lineA}${lineB}`, points: []
     });
     return { message: `垂足 ${foot}：${from}${foot}⊥${lineA}${lineB}` };
@@ -3326,6 +3336,7 @@
     out += drawReplayFocus(pos);
     out += drawSnapHint(pos);
     out += drawCreatePreview(pos);
+    out += drawToolboxPreview(pos);
     els.stage.innerHTML = out;
     els.emptyHint.classList.toggle('hidden', state.points.size > 0);
     updateInfoCard();
@@ -3679,6 +3690,10 @@
 
   function handleClick(sx, sy) {
     const pos = computePositions();
+    if (toolboxSession) {
+      handleToolboxCanvasClick(sx, sy, pos);
+      return;
+    }
     if (state.guidePick) {
       const pt = findNearestPoint(sx, sy, pos);
       if (pt) {
@@ -3855,7 +3870,7 @@
     state.hoverVertex = null;
     state.snapHint = null;
 
-    if (pt && isDraggablePoint(state.points.get(pt.name))) {
+    if (pt && !toolboxSession && isDraggablePoint(state.points.get(pt.name))) {
       state.selection = { kind: 'point', name: pt.name };
       beginGesture();
       dragState = {
@@ -4213,6 +4228,7 @@
 
   function clearObjects() {
     if (replayState) stopReplay();
+    if (toolboxSession) dropToolboxSession(false);
     state.points.clear();
     state.shapes = [];
     state.marks.lengths.clear();
@@ -4568,6 +4584,7 @@
     const after = takeSnapshot();
     const names = rows.map((row) => row.point).join('、');
     pushHistory(`确认调整点 ${names}`, after);
+    if (toolboxSession && !toolboxExecuting) dropToolboxSession(false);
     validateGeometry();
     refresh();
     scheduleAux();
@@ -4578,6 +4595,7 @@
   function settleParamAuth(id, confirmed) {
     const rows = pendingParamAuths.get(id);
     pendingParamAuths.delete(id);
+    toolboxParamAuthIds.delete(id);
     document.querySelectorAll(`.param-confirm[data-param-id="${id}"]`).forEach((el) => el.remove());
     if (!rows) return;
     if (!confirmed) {
@@ -4603,6 +4621,7 @@
   function settleRedefine(id, confirmed) {
     const retry = pendingRedefines.get(id);
     pendingRedefines.delete(id);
+    toolboxAuthIds.delete(id);
     document.querySelectorAll(`.redefine-confirm[data-redefine-id="${id}"]`).forEach((el) => el.remove());
     if (!retry) return;
     if (!confirmed) {
@@ -5003,6 +5022,19 @@
   });
   let auxTimer = null;
   let guideSession = null;
+  let toolboxSession = null;
+  let toolboxSessionId = 0;
+  let toolboxSessionSeq = 0;
+  let toolboxAuthEpoch = 0;
+  const toolboxAuthIds = new Set();
+  const toolboxParamAuthIds = new Set();
+  let toolboxPreviewSeq = 0;
+  let toolboxBuildCount = 0;
+  let toolboxTrialCount = 0;
+  let toolboxBuilt = null;
+  let toolboxNotice = '';
+  let toolboxPreviewToken = null;
+  let toolboxExecuting = false;
   let recommendCache = [];
   let presetCategory = 'all';
   let presetQuery = '';
@@ -5034,10 +5066,16 @@
     return window.GeoCore.serializeState(state);
   }
 
+  /* 纯读取当前文档快照：只序列化当前状态，不修改任何项目元数据（updatedAt 等）。
+   * 渲染、校验、导出、工具箱预览与取消等只读路径均使用此函数。 */
   function getDocument() {
     if (!window.GeoCore) return { version: '2.0.0', objects: [], constraints: [], constructions: [] };
-    state.meta.updatedAt = Date.now();
     return window.GeoCore.toDocument(state, state.meta);
+  }
+
+  /* 仅当项目内容真实发生变化时更新项目元数据时间戳。 */
+  function touchProjectUpdatedAt() {
+    state.meta.updatedAt = Date.now();
   }
 
   function getPositionsPlain() {
@@ -5209,6 +5247,7 @@
   }
 
   function pushHistory(label, snapshot) {
+    touchProjectUpdatedAt();
     historyManager.push(label, snapshot);
   }
 
@@ -5217,6 +5256,8 @@
   }
 
   function afterRestore(label) {
+    if (toolboxSession) dropToolboxSession(false);
+    touchProjectUpdatedAt();
     syncControls();
     syncViewInputs();
     validateGeometry();
@@ -5281,6 +5322,7 @@
 
   function transact(label, fn) {
     const before = takeSnapshot();
+    const toolboxTokenBefore = toolboxSession && !toolboxExecuting ? toolboxModelToken() : null;
     let result;
     try {
       result = fn();
@@ -5288,6 +5330,11 @@
       const after = takeSnapshot();
       if (before && after && !window.GeoCore.snapshotEqual(before, after)) {
         pushHistory(label, after);
+      }
+      if (toolboxTokenBefore !== null && toolboxSession && !toolboxExecuting &&
+        toolboxModelToken() !== toolboxTokenBefore) {
+        dropToolboxSession(false);
+        toast('模型已变化，工具箱待定操作已失效，请重新选择工具');
       }
       // 清空画布 / 载入示例 / 练习答案等直接改状态的入口不经过 Action 引擎，
       // 这里统一补一次验证，避免验证面板停留在上一次构造的状态。
@@ -5550,7 +5597,7 @@
       if (gate) return gate;
       return addPerpendicularFoot(
         actionName(action.name), actionName(action.from),
-        actionName(action.a), actionName(action.b)
+        actionName(action.a), actionName(action.b), action.scope
       );
     },
 
@@ -5730,8 +5777,65 @@
     movePoint(action) {
       const p = state.points.get(action.name);
       if (!p) return { error: `点 ${action.name} 不存在` };
-      if (!action.patch || typeof action.patch !== 'object') return { error: '缺少点位置数据' };
-      Object.assign(p, action.patch, { name: action.name });
+      const patch = action.patch;
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return { error: '缺少点位置数据' };
+      const allowedKeys = new Set([
+        'name', 'type', 'color', 'manual', 'exactX', 'exactY',
+        'x', 'y', 't', 'theta', 'radius', 'angle', 'r', 'phi', 'h', 'k', 'sign', 'side', 'distance',
+        'a', 'b', 'c', 'd', 'center', 'v', 'p', 'from'
+      ]);
+      for (const key of Object.keys(patch)) {
+        if (!allowedKeys.has(key)) return { error: `点位置数据包含不支持的字段：${key}` };
+      }
+      if (patch.name !== undefined && String(patch.name).toUpperCase() !== action.name) {
+        return { error: 'movePoint 不能修改点名称' };
+      }
+      if (patch.type !== undefined && patch.type !== p.type) {
+        return { error: 'movePoint 不能修改点类型' };
+      }
+      for (const key of ['a', 'b', 'c', 'd', 'center', 'v', 'p', 'from']) {
+        if (patch[key] !== undefined) {
+          const current = p[key] === undefined || p[key] === null ? '' : String(p[key]).toUpperCase();
+          if (typeof patch[key] !== 'string' || patch[key].toUpperCase() !== current) {
+            return { error: 'movePoint 不能修改点的依赖关系' };
+          }
+        }
+      }
+      if ((patch.x !== undefined || patch.y !== undefined) && (patch.x === undefined || patch.y === undefined)) {
+        return { error: 'movePoint 的 x 与 y 必须同时提供' };
+      }
+      for (const key of ['x', 'y', 't', 'theta', 'radius', 'angle', 'r', 'phi', 'h', 'k', 'sign', 'side', 'distance']) {
+        if (patch[key] === undefined) continue;
+        if (typeof patch[key] !== 'number' || !Number.isFinite(patch[key])) {
+          return { error: `点参数 ${key} 必须为有限数值` };
+        }
+        if ((key === 'radius' || key === 'r' || key === 'distance') && !(patch[key] > 0)) {
+          return { error: `点参数 ${key} 必须大于 0` };
+        }
+      }
+      if (patch.manual !== undefined && typeof patch.manual !== 'boolean') {
+        return { error: '点位置数据的 manual 必须为布尔值' };
+      }
+      if (patch.color !== undefined && typeof patch.color !== 'string') {
+        return { error: '点位置数据的颜色必须为字符串' };
+      }
+      for (const key of ['exactX', 'exactY']) {
+        if (patch[key] !== undefined && typeof patch[key] !== 'string' &&
+          !(typeof patch[key] === 'number' && Number.isFinite(patch[key]))) {
+          return { error: `点位置数据的 ${key} 必须为字符串或有限数值` };
+        }
+      }
+      const clean = {};
+      for (const key of Object.keys(patch)) {
+        if (key === 'name') continue;
+        if (key === 'color') {
+          clean.color = window.GeoCore && typeof window.GeoCore.normalizeColor === 'function'
+            ? window.GeoCore.normalizeColor(patch.color) : patch.color;
+          continue;
+        }
+        clean[key] = patch[key];
+      }
+      Object.assign(p, clean, { name: action.name });
       return { message: `已移动点 ${action.name}` };
     },
 
@@ -6813,14 +6917,18 @@
     const options = opts || {};
     const list = actions == null ? [] : (Array.isArray(actions) ? actions.slice() : [actions]);
     const atomic = options.atomic !== false;
+    /* 工具箱隔离预演：同一套 Action/求解/验证规则，但跳过历史、验证面板、渲染、自动保存等一切副作用 */
+    const sandbox = options.sandbox === true;
+    const recordBatch = (payload) => { if (!sandbox) lastActionBatch = payload; };
     const providedBefore = options.beforeSnapshot || null;
     const selectionBefore = state.selection;
     const hadPoints = state.points.size > 0;
+    const toolboxTokenBefore = !sandbox && toolboxSession && !toolboxExecuting ? toolboxModelToken() : null;
     // Phase A：先定权再执行；计划只取一次，预览与执行共用
     const definitionPlan = resolveDefinitionPlan(list);
     if (definitionPlan.errors.length) {
       const errors = definitionPlan.errors;
-      lastActionBatch = {
+      recordBatch({
         label: options.label || '构造操作',
         actions: list.filter(Boolean),
         added: [],
@@ -6831,7 +6939,7 @@
         total: list.length,
         definitionConflict: true,
         at: Date.now()
-      };
+      });
       return {
         added: [],
         errors: errors.slice(),
@@ -6860,7 +6968,7 @@
         error: rejectedEntry[1].message,
         code: 'E_DOWNGRADE_UNSUPPORTED'
       };
-      lastActionBatch = {
+      recordBatch({
         label: options.label || '构造操作',
         actions: list.filter(Boolean),
         added: [],
@@ -6871,7 +6979,7 @@
         total: list.length,
         definitionConflict: true,
         at: Date.now()
-      };
+      });
       return {
         added: [],
         errors: [rejectError],
@@ -6912,7 +7020,7 @@
     const phaseB = phaseBOrder(execList, planByAction);
     if (phaseB.errors.length) {
       currentPhaseAPlan = prevPlan;
-      lastActionBatch = {
+      recordBatch({
         label: options.label || '构造操作',
         actions: list.filter(Boolean),
         added: [],
@@ -6923,7 +7031,7 @@
         total: list.length,
         definitionConflict: true,
         at: Date.now()
-      };
+      });
       return {
         added: [],
         errors: phaseB.errors.slice(),
@@ -6987,7 +7095,7 @@
     }
     if (selfCheckError) {
       currentPhaseAPlan = prevPlan;
-      lastActionBatch = {
+      recordBatch({
         label: options.label || '构造操作',
         actions: list.filter(Boolean),
         added: [],
@@ -6997,9 +7105,11 @@
         executed: 0,
         total: list.length,
         at: Date.now()
-      };
-      validateGeometry();
-      refresh();
+      });
+      if (!sandbox) {
+        validateGeometry();
+        refresh();
+      }
       return {
         added: [],
         errors: [selfCheckError],
@@ -7064,8 +7174,8 @@
     const redefineBlockers = redefinePlan.blockers;
 
     if (outcome.preflight) {
-      state.selection = selectionBefore;
-      lastActionBatch = {
+      if (!sandbox) state.selection = selectionBefore;
+      recordBatch({
         label: options.label || '构造操作',
         actions: list.filter(Boolean),
         added: [],
@@ -7076,7 +7186,7 @@
         total: list.length,
         preflight: true,
         at: Date.now()
-      };
+      });
       return {
         added: [],
         errors: outcome.errors.slice(),
@@ -7137,7 +7247,7 @@
         error: `断言未能满足：${failLabel}（${reasonText}）`,
         code: phaseCResult.code
       };
-      lastActionBatch = {
+      recordBatch({
         label: options.label || '构造操作',
         actions: list.filter(Boolean),
         added: [],
@@ -7147,9 +7257,11 @@
         executed: 0,
         total: list.length,
         at: Date.now()
-      };
-      validateGeometry();
-      refresh();
+      });
+      if (!sandbox) {
+        validateGeometry();
+        refresh();
+      }
       return {
         added: [],
         errors: [pcError],
@@ -7169,9 +7281,9 @@
     }
     const after = takeSnapshot();
     const changed = before && after && !window.GeoCore.snapshotEqual(before, after);
-    if (!changed && errors.length) state.selection = selectionBefore;
+    if (!changed && errors.length && !sandbox) state.selection = selectionBefore;
 
-    lastActionBatch = {
+    recordBatch({
       label: options.label || '构造操作',
       actions: list.filter(Boolean),
       added: added.slice(),
@@ -7181,32 +7293,46 @@
       executed: outcome.executed,
       total: outcome.total,
       at: Date.now()
-    };
+    });
 
     if (changed) {
-      if (replayState && list.some((item) => item && item.type !== 'movePoint')) stopReplay();
-      if (practiceState && practiceState.result) {
-        practiceState.result = null;
-        practiceState.solved = false;
-        renderPracticePanel();
+      if (!sandbox) {
+        touchProjectUpdatedAt();
+        if (replayState && list.some((item) => item && item.type !== 'movePoint')) stopReplay();
+        if (practiceState && practiceState.result) {
+          practiceState.result = null;
+          practiceState.solved = false;
+          renderPracticePanel();
+        }
+        if (options.recordHistory !== false) pushHistory(options.label || '构造操作', after);
+        validateGeometry();
+        refresh();
+        if (!hadPoints && state.points.size > 0 && options.fitOnFirst !== false) fitView(false);
+        scheduleAux();
+        scheduleAutosave();
+        changeListeners.forEach((fn) => {
+          try { fn(getDocument()); } catch (err) { /* ignore listener errors */ }
+        });
       }
-      if (options.recordHistory !== false) pushHistory(options.label || '构造操作', after);
-      validateGeometry();
-      refresh();
-      if (!hadPoints && state.points.size > 0 && options.fitOnFirst !== false) fitView(false);
-      scheduleAux();
-      scheduleAutosave();
-      changeListeners.forEach((fn) => {
-        try { fn(getDocument()); } catch (err) { /* ignore listener errors */ }
-      });
     } else if (outcome.rolledBack) {
       /* 原子整批失败：几何与约束已恢复到执行前，画面与验证状态必须一起回滚 */
-      validateGeometry();
-      refresh();
+      if (!sandbox) {
+        validateGeometry();
+        refresh();
+      }
     } else if (errors.length && !outcome.rolledBack && !atomic) {
       /* 仅显式非原子模式保留部分成功结果，并刷新对应界面 */
-      validateGeometry();
-      refresh();
+      if (!sandbox) {
+        validateGeometry();
+        refresh();
+      }
+    }
+
+    // 外部入口改变了几何模型：使待定工具箱会话失效（工具箱自身确认执行由 toolboxExecuting 排除）
+    if (toolboxTokenBefore !== null && toolboxSession && !toolboxExecuting &&
+      toolboxModelToken() !== toolboxTokenBefore) {
+      dropToolboxSession(false);
+      toast('模型已变化，工具箱待定操作已失效，请重新选择工具');
     }
 
     return {
@@ -7311,23 +7437,176 @@
     autosave.saveNow();
   }
 
+  function validateProjectSnapshotData(snap) {
+    if (!window.GeoCore || typeof window.GeoCore.validateSnapshot !== 'function') {
+      return ['几何核心缺少项目校验能力'];
+    }
+    return window.GeoCore.validateSnapshot(snap)
+      .filter((issue) => issue.level === 'error')
+      .map((issue) => issue.message);
+  }
+
+  function createTempProjectState() {
+    return {
+      points: new Map(),
+      shapes: [],
+      conditions: [],
+      marks: { lengths: new Set(), angles: new Set(), lengthExact: new Set() },
+      extraAngles: new Map(),
+      settings: {},
+      view: { cx: 0, cy: 0, scale: 70 },
+      seq: 1,
+      condSeq: 1,
+      selection: null,
+      hoverVertex: null,
+      snapHint: null,
+      create: { mode: null, points: [], center: null, pointer: null },
+      nlActive: null
+    };
+  }
+
+  /* 统一外部项目校验（纯函数，不触碰当前 state/history/UI）：
+   * 结构校验 → document/snapshot 一致性校验 → 迁移转换 → 临时状态试恢复与再次校验。
+   * 全部通过才返回候选 snapshot；任何失败返回明确错误，当前项目保持不变。 */
+  function prepareProjectPayload(data) {
+    const core = window.GeoCore;
+    if (!core || typeof core.validateSnapshot !== 'function' || typeof core.validateDocument !== 'function') {
+      return { ok: false, error: '项目校验模块未加载' };
+    }
+    const hasSnapshotField = data.snapshot !== undefined && data.snapshot !== null;
+    const hasDocumentField = data.document !== undefined && data.document !== null;
+    let doc = null;
+    let snapshot = null;
+    if (hasSnapshotField) {
+      if (typeof data.snapshot !== 'object' || Array.isArray(data.snapshot) || !Array.isArray(data.snapshot.points)) {
+        return { ok: false, error: '项目文件校验失败：snapshot 结构不合法（缺少 points 数组）' };
+      }
+      snapshot = data.snapshot;
+    }
+    if (hasDocumentField) {
+      if (typeof data.document !== 'object' || Array.isArray(data.document) || !Array.isArray(data.document.objects)) {
+        return { ok: false, error: '项目文件校验失败：document 结构不合法（缺少 objects 数组）' };
+      }
+      doc = data.document;
+    }
+    if (!snapshot && !doc) {
+      if (Array.isArray(data.objects)) {
+        doc = data;
+      } else {
+        return { ok: false, error: '不是有效的 NL2Geometry 项目文件' };
+      }
+    }
+    const errors = [];
+    if (doc) {
+      core.validateDocument(doc).filter((x) => x.level === 'error').forEach((x) => errors.push(x.message));
+    }
+    if (snapshot) {
+      validateProjectSnapshotData(snapshot).forEach((msg) => errors.push(msg));
+    }
+    if (doc && snapshot) {
+      if (typeof core.compareDocumentSnapshot === 'function') {
+        core.compareDocumentSnapshot(doc, snapshot)
+          .filter((x) => x.level === 'error')
+          .forEach((x) => errors.push(x.message));
+      } else {
+        errors.push('项目文件缺少 document/snapshot 一致性校验能力');
+      }
+    }
+    if (errors.length) {
+      return { ok: false, error: '项目文件校验失败：' + [...new Set(errors)].join('；') };
+    }
+    let candidate = snapshot;
+    if (!candidate) {
+      try {
+        candidate = core.documentToSnapshot(doc);
+      } catch (err) {
+        return {
+          ok: false,
+          error: '项目文件校验失败：document 转换失败（' + (err && err.message ? err.message : String(err)) + '）'
+        };
+      }
+      const convertedIssues = validateProjectSnapshotData(candidate);
+      if (convertedIssues.length) {
+        return { ok: false, error: '项目文件校验失败：' + [...new Set(convertedIssues)].join('；') };
+      }
+    }
+    // 复制到独立快照并规范化颜色（容器默认色/防御性兜底；非法颜色已在校验阶段拒绝）
+    try {
+      const clone = JSON.parse(JSON.stringify(candidate));
+      const normalize = typeof core.normalizeColor === 'function' ? core.normalizeColor : ((c) => c);
+      for (const p of clone.points || []) {
+        if (p && typeof p === 'object') p.color = normalize(p.color || '#111111');
+      }
+      for (const s of clone.shapes || []) {
+        if (s && typeof s === 'object') s.color = normalize(s.color || '#111111');
+      }
+      candidate = clone;
+    } catch (err) {
+      return { ok: false, error: '项目文件校验失败：无法复制候选快照' };
+    }
+    // 临时状态试恢复与复检：不接触当前模型，确保恢复/序列化路径不会因结构问题异常
+    try {
+      const temp = createTempProjectState();
+      core.restoreState(temp, candidate);
+      const round = core.serializeState(temp);
+      const tempIssues = validateProjectSnapshotData(round);
+      if (tempIssues.length) {
+        return { ok: false, error: '项目文件校验失败：' + [...new Set(tempIssues)].join('；') };
+      }
+      core.toDocument(temp, {});
+    } catch (err) {
+      return {
+        ok: false,
+        error: '项目文件校验失败：无法在临时状态中恢复（' + (err && err.message ? err.message : String(err)) + '）'
+      };
+    }
+    let metadata = null;
+    if (doc && doc.metadata && typeof doc.metadata === 'object' && !Array.isArray(doc.metadata)) {
+      metadata = {};
+      if (typeof doc.metadata.name === 'string' && doc.metadata.name.trim()) metadata.name = doc.metadata.name;
+      if (typeof doc.metadata.createdAt === 'number' && Number.isFinite(doc.metadata.createdAt)) metadata.createdAt = doc.metadata.createdAt;
+      if (typeof doc.metadata.updatedAt === 'number' && Number.isFinite(doc.metadata.updatedAt)) metadata.updatedAt = doc.metadata.updatedAt;
+    }
+    let docView = null;
+    if (doc && doc.view && typeof doc.view === 'object' && !Array.isArray(doc.view)) {
+      docView = doc.view;
+      for (const key of ['cx', 'cy', 'scale']) {
+        if (docView[key] !== undefined &&
+          (typeof docView[key] !== 'number' || !Number.isFinite(docView[key]))) {
+          return { ok: false, error: `项目文件校验失败：document.view.${key} 必须为有限数值` };
+        }
+      }
+      if (docView.scale !== undefined && !(docView.scale > 0)) {
+        return { ok: false, error: '项目文件校验失败：document.view.scale 必须大于 0' };
+      }
+    }
+    return { ok: true, snapshot: candidate, metadata, docView };
+  }
+
   function restoreAutosave() {
     if (/[?&]fresh=1/.test(location.search)) return false;
     const data = autosave.read();
-    if (!data) return false;
-    if (data.snapshot && Array.isArray(data.snapshot.points)) {
-      window.GeoCore.restoreState(state, data.snapshot);
+    if (!data || typeof data !== 'object') return false;
+    const prepared = prepareProjectPayload(data);
+    if (!prepared.ok) return false;
+    const backup = window.GeoCore ? window.GeoCore.serializeState(state) : null;
+    const backupMeta = JSON.parse(JSON.stringify(state.meta));
+    try {
+      window.GeoCore.restoreState(state, prepared.snapshot);
       adoptLegacyPointOrigins();
-      if (data.document && data.document.metadata) {
-        state.meta = Object.assign({}, state.meta, data.document.metadata);
+      if (prepared.metadata) {
+        state.meta = Object.assign({}, state.meta, prepared.metadata);
       }
       return true;
+    } catch (err) {
+      if (backup && window.GeoCore) {
+        try {
+          window.GeoCore.restoreState(state, backup);
+          state.meta = backupMeta;
+        } catch (restoreErr) { /* ignore */ }
+      }
+      return false;
     }
-    if (data.document) {
-      const loaded = loadProjectData(data);
-      return loaded.ok;
-    }
-    return false;
   }
 
   function exportProject() {
@@ -7347,21 +7626,21 @@
       return { ok: false, error: 'DSL 模块未加载，无法迁移旧项目' };
     }
     const before = takeSnapshot();
-    clearObjects();
-    state.settings = { axes: true, grid: true, coords: true, snap: false, snapInt: false, angleSnap: true };
-    state.view = { cx: 0, cy: 0, scale: 70 };
-    const doc = window.GeoCore
-      ? window.GeoCore.toDocument(state, Object.assign({}, state.meta))
+    const beforeMeta = JSON.parse(JSON.stringify(state.meta));
+    // 先在空文档上完成迁移编译与检查，不触碰当前模型
+    const emptyDoc = window.GeoCore
+      ? window.GeoCore.toDocument(createTempProjectState(), {})
       : { objects: [], constraints: [] };
-    const compiled = window.GeoDSL.compileLegacyCommands(commands, doc);
+    let compiled;
+    try {
+      compiled = window.GeoDSL.compileLegacyCommands(commands, emptyDoc);
+    } catch (err) {
+      return {
+        ok: false,
+        error: '旧项目迁移失败：' + (err && err.message ? err.message : String(err))
+      };
+    }
     if (compiled.errors.length) {
-      if (before && window.GeoCore) window.GeoCore.restoreState(state, before);
-      syncControls();
-      syncViewInputs();
-      renderQuickForm();
-      renderGuideSession();
-      validateGeometry();
-      refresh();
       return {
         ok: false,
         error: '旧项目迁移失败：' +
@@ -7369,30 +7648,45 @@
       };
     }
     if (!compiled.actions.length) {
-      if (before && window.GeoCore) window.GeoCore.restoreState(state, before);
-      validateGeometry();
-      refresh();
       return { ok: false, error: '旧项目没有可迁移的命令' };
     }
-    const res = executeActions(compiled.actions, {
-      label: '导入旧项目',
-      atomic: true,
-      recordHistory: false,
-      allowRedefine: true,
-      beforeSnapshot: before,
-      fitOnFirst: false
-    });
-    if (res.errors.length) {
-      if (before && window.GeoCore) window.GeoCore.restoreState(state, before);
-      syncControls();
-      syncViewInputs();
-      renderQuickForm();
-      renderGuideSession();
-      validateGeometry();
-      refresh();
+    let res = null;
+    let validationError = '';
+    try {
+      clearObjects();
+      state.settings = { axes: true, grid: true, coords: true, snap: false, snapInt: false, angleSnap: true };
+      state.view = { cx: 0, cy: 0, scale: 70 };
+      res = executeActions(compiled.actions, {
+        label: '导入旧项目',
+        atomic: true,
+        recordHistory: false,
+        allowRedefine: true,
+        beforeSnapshot: before,
+        fitOnFirst: false
+      });
+      if (!res.errors.length) {
+        const issues = validateProjectSnapshotData(window.GeoCore.serializeState(state));
+        if (issues.length) {
+          validationError = '旧项目迁移结果校验失败：' + [...new Set(issues)].join('；');
+        }
+      }
+    } catch (err) {
+      validationError = '旧项目迁移失败：' + (err && err.message ? err.message : String(err));
+    }
+    if ((res && res.errors.length) || validationError) {
+      try {
+        if (before && window.GeoCore) window.GeoCore.restoreState(state, before);
+        state.meta = beforeMeta;
+        syncControls();
+        syncViewInputs();
+        renderQuickForm();
+        renderGuideSession();
+        validateGeometry();
+        refresh();
+      } catch (restoreErr) { /* ignore */ }
       return {
         ok: false,
-        error: '旧项目迁移执行失败：' + res.errors.map((item) => item.error).join('；')
+        error: validationError || ('旧项目迁移执行失败：' + res.errors.map((item) => item.error).join('；'))
       };
     }
     state.meta = {
@@ -7437,54 +7731,59 @@
     } catch (err) {
       return { ok: false, error: 'JSON 解析失败：' + err.message };
     }
-    if (!data || typeof data !== 'object') return { ok: false, error: '项目文件内容为空' };
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { ok: false, error: '项目文件内容为空' };
+    }
     const legacyCommands = Array.isArray(data.commands) ? data.commands
       : Array.isArray(data.legacyCommands) ? data.legacyCommands : null;
-    const hasSnapshot = data.snapshot && Array.isArray(data.snapshot.points);
-    const hasDocument = data.document && Array.isArray(data.document.objects);
-    if (legacyCommands && !hasSnapshot && !hasDocument) {
+    const hasSnapshotField = data.snapshot !== undefined && data.snapshot !== null;
+    const hasDocumentField = data.document !== undefined && data.document !== null;
+    if (legacyCommands && !hasSnapshotField && !hasDocumentField && !Array.isArray(data.objects)) {
       return importLegacyProject(data, legacyCommands);
     }
-    let snapshot = null;
-    let doc = null;
-    if (data.snapshot && Array.isArray(data.snapshot.points)) {
-      snapshot = data.snapshot;
-      doc = data.document || null;
-    } else if (data.document && Array.isArray(data.document.objects)) {
-      doc = data.document;
-      snapshot = window.GeoCore.documentToSnapshot(doc);
-    } else if (Array.isArray(data.objects)) {
-      doc = data;
-      snapshot = window.GeoCore.documentToSnapshot(doc);
-    } else {
-      return { ok: false, error: '不是有效的 NL2Geometry 项目文件' };
+    // 所有校验在纯函数与临时状态中完成；任一失败直接返回，不触碰当前模型/历史/元数据/UI
+    const prepared = prepareProjectPayload(data);
+    if (!prepared.ok) return { ok: false, error: prepared.error };
+    const beforeSnapshot = takeSnapshot();
+    const beforeMeta = JSON.parse(JSON.stringify(state.meta));
+    try {
+      window.GeoCore.restoreState(state, prepared.snapshot);
+      if (toolboxSession) dropToolboxSession(false);
+      touchProjectUpdatedAt();
+      adoptLegacyPointOrigins();
+      if (practiceState) exitPractice(true);
+      if (prepared.docView) state.view = Object.assign({ cx: 0, cy: 0, scale: 70 }, prepared.docView);
+      guideSession = null;
+      state.guidePick = null;
+      if (prepared.metadata && prepared.metadata.name) state.meta.name = prepared.metadata.name;
+      syncControls();
+      syncViewInputs();
+      renderQuickForm();
+      renderGuideSession();
+      validateGeometry();
+      refresh();
+      initHistory();
+      fitView(false);
+      scheduleAutosave();
+      render();
+      toast('项目已打开');
+      return { ok: true };
+    } catch (err) {
+      try {
+        window.GeoCore.restoreState(state, beforeSnapshot);
+        state.meta = beforeMeta;
+        syncControls();
+        syncViewInputs();
+        renderQuickForm();
+        renderGuideSession();
+        validateGeometry();
+        refresh();
+      } catch (restoreErr) { /* ignore */ }
+      return {
+        ok: false,
+        error: '项目载入失败：' + (err && err.message ? err.message : String(err))
+      };
     }
-    if (doc) {
-      const issues = window.GeoCore.validateDocument(doc);
-      const fatal = issues.filter((x) => x.level === 'error');
-      if (fatal.length) {
-        return { ok: false, error: fatal.map((x) => x.message).join('；') };
-      }
-      if (doc.metadata && doc.metadata.name) state.meta.name = doc.metadata.name;
-    }
-    window.GeoCore.restoreState(state, snapshot);
-    adoptLegacyPointOrigins();
-    if (practiceState) exitPractice(true);
-    if (doc && doc.view) state.view = Object.assign({ cx: 0, cy: 0, scale: 70 }, doc.view);
-    guideSession = null;
-    state.guidePick = null;
-    syncControls();
-    syncViewInputs();
-    renderQuickForm();
-    renderGuideSession();
-    validateGeometry();
-    refresh();
-    initHistory();
-    fitView(false);
-    scheduleAutosave();
-    render();
-    toast('项目已打开');
-    return { ok: true };
   }
 
   function newProject() {
@@ -7751,6 +8050,895 @@
       (note ? `<p class="inspector-note">${escapeHtml(note)}</p>` : '');
   }
 
+  /* ---------------- 可视化构造工具箱 ---------------- */
+
+  function toolboxTool() {
+    return toolboxSession && window.GeoToolbox ? window.GeoToolbox.getTool(toolboxSession.toolId) : null;
+  }
+
+  function toolboxSchemaErrors(actions) {
+    if (!window.GeoActionSchema || typeof window.GeoActionSchema.validateBatch !== 'function') return '';
+    try {
+      const batch = window.GeoActionSchema.validateBatch(actions, actionSchemaContext());
+      if (!batch.ok) return batch.errors.map((e) => e.error).join('；');
+    } catch (err) {
+      return '预验证失败：' + (err && err.message ? err.message : String(err));
+    }
+    return '';
+  }
+
+  function toolboxModelToken() {
+    try {
+      return JSON.stringify({
+        points: [...state.points.values()],
+        shapes: state.shapes,
+        conditions: state.conditions
+      });
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function toolboxCurrentAuthBinding(actions, token) {
+    if (!window.GeoToolbox || typeof window.GeoToolbox.createPreviewBinding !== 'function') return null;
+    return window.GeoToolbox.createPreviewBinding({
+      sessionId: toolboxSessionId,
+      toolId: toolboxSession ? toolboxSession.toolId : '',
+      values: toolboxSession ? toolboxSession.values : null,
+      modelToken: token,
+      actions,
+      epoch: toolboxAuthEpoch
+    });
+  }
+
+  function toolboxAuthMatches(binding, actions, token) {
+    if (!binding || !toolboxSession || !window.GeoToolbox ||
+      typeof window.GeoToolbox.samePreviewBinding !== 'function') return false;
+    const current = toolboxCurrentAuthBinding(actions, token);
+    return window.GeoToolbox.samePreviewBinding(binding, current);
+  }
+
+  /* 使所有工具箱授权立即失效：
+   * - 版本号单调递增（参数改回原值也不会让旧授权复活）；
+   * - 移除旧授权条 DOM；
+   * - 改写授权默认保留失效记录，其回调内部仍会校验绑定并拒绝执行，便于直接触发时也安全；
+   *   purge=true（会话结束/切换工具）时连同记录一并清理。 */
+  function invalidateToolboxAuth(options) {
+    const purge = !!(options && options.purge);
+    toolboxAuthEpoch += 1;
+    toolboxAuthIds.forEach((id) => {
+      document.querySelectorAll(`.redefine-confirm[data-redefine-id="${id}"]`).forEach((el) => el.remove());
+      if (purge) pendingRedefines.delete(id);
+    });
+    toolboxParamAuthIds.forEach((id) => {
+      document.querySelectorAll(`.param-confirm[data-param-id="${id}"]`).forEach((el) => el.remove());
+      pendingParamAuths.delete(id);
+    });
+    toolboxParamAuthIds.clear();
+    if (purge) toolboxAuthIds.clear();
+  }
+
+  /* 工具箱隔离预演：使用与正式执行相同的 ActionEngine / Phase 规则试跑候选 Action，
+   * 再用同一个 GeoValidator 检查是否引入新的几何退化或冲突。
+   * 无论成功、失败还是异常，都在 finally 中完整恢复模型、UI 选择与临时交互状态。 */
+  function toolboxPreviewTrial(actions) {
+    toolboxTrialCount += 1;
+    const classify = window.GeoToolbox && window.GeoToolbox.classifyPrecheck;
+    const classifyFailure = window.GeoToolbox && typeof window.GeoToolbox.classifyFailure === 'function'
+      ? window.GeoToolbox.classifyFailure
+      : null;
+    if (typeof classify !== 'function') {
+      return { ok: false, status: 'blocked', category: 'unsupported',
+        message: '该操作暂不支持预检查，无法确认执行', issues: [], warnings: [] };
+    }
+    const failurePrecheck = (input) => {
+      if (typeof classifyFailure === 'function') return classifyFailure(input);
+      const data = input || {};
+      const text = data.message || '预演失败，无法确认执行';
+      return { ok: false, status: 'blocked', category: data.category || 'error', message: text, issues: [], warnings: [] };
+    };
+    const core = window.GeoCore;
+    const validator = window.GeoValidator;
+    if (!core || typeof core.serializeState !== 'function' || typeof core.restoreState !== 'function' ||
+      typeof core.toDocument !== 'function') {
+      return classify({ unsupported: true, unsupportedReason: '几何核心缺少快照能力', warnings: [] });
+    }
+    if (!validator || typeof validator.validateDocument !== 'function') {
+      return classify({ unsupported: true, unsupportedReason: '几何验证器未加载', warnings: [] });
+    }
+    const beforeSnapshot = takeSnapshot();
+    if (!beforeSnapshot) {
+      return failurePrecheck({ source: 'snapshot', message: '无法保存当前模型快照' });
+    }
+    const uiBefore = {
+      selection: state.selection,
+      hoverVertex: state.hoverVertex,
+      snapHint: state.snapHint,
+      create: state.create ? JSON.parse(JSON.stringify(state.create)) : null,
+      nlActive: state.nlActive ? JSON.parse(JSON.stringify(state.nlActive)) : null
+    };
+    let baseline = null;
+    let outcome = null;
+    let validation = null;
+    let failure = null;
+    let phase = 'baseline';
+    try {
+      baseline = validator.validateDocument(core.toDocument(state, Object.assign({}, state.meta)));
+      phase = 'execute';
+      outcome = executeActions(actions, {
+        label: '工具箱预演',
+        atomic: true,
+        allowRedefine: true,
+        fitOnFirst: false,
+        sandbox: true
+      });
+      if (!(outcome.errors || []).length) {
+        phase = 'validate';
+        validation = validator.validateDocument(core.toDocument(state, Object.assign({}, state.meta)));
+      }
+    } catch (err) {
+      failure = {
+        error: err,
+        detail: err && err.message ? err.message : String(err),
+        phase
+      };
+    } finally {
+      core.restoreState(state, beforeSnapshot);
+      state.selection = uiBefore.selection;
+      state.hoverVertex = uiBefore.hoverVertex;
+      state.snapHint = uiBefore.snapHint;
+      if (uiBefore.create) state.create = uiBefore.create;
+      state.nlActive = uiBefore.nlActive;
+    }
+    if (failure) {
+      return failurePrecheck({
+        source: failure.phase,
+        error: failure.error,
+        message: '预演运行异常（' + failure.detail + '）'
+      });
+    }
+    if (!baseline || typeof baseline !== 'object') {
+      return failurePrecheck({ source: 'baseline-validation', message: '无法计算构造前的基线验证结果' });
+    }
+    if ((outcome.errors || []).length) {
+      return classify({ executionErrors: outcome.errors, warnings: [] });
+    }
+    if (!validation) {
+      return failurePrecheck({ source: 'result-validation', message: '预演未产生可验证的结果' });
+    }
+    const diff = typeof window.GeoToolbox.introducedValidationIssues === 'function'
+      ? window.GeoToolbox.introducedValidationIssues(baseline, validation)
+      : null;
+    if (!diff) {
+      return failurePrecheck({ source: 'diff', message: '缺少验证差异判定' });
+    }
+    const precheck = classify({ introducedErrors: diff.errors, warnings: diff.warnings });
+    precheck.resultStatus = validation.status || null;
+    precheck.changed = !!outcome.changed;
+    return precheck;
+  }
+
+  /* 对外诊断数据的深拷贝工具：返回值与内部缓存完全隔离，外部修改不得影响内部状态。 */
+  function cloneToolboxDiagnostic(value) {
+    if (value === undefined) return undefined;
+    try { return JSON.parse(JSON.stringify(value)); } catch (err) { return null; }
+  }
+
+  /* 结构化失败分类：优先使用错误对象的 category/status/code 与异常类型，不按文案猜测；
+   * 无法可靠分类时归入 error，保留原始错误信息。 */
+  function toolboxClassifyFailure(input) {
+    if (window.GeoToolbox && typeof window.GeoToolbox.classifyFailure === 'function') {
+      return window.GeoToolbox.classifyFailure(input);
+    }
+    const data = input || {};
+    const text = data.message || '预演失败，无法确认执行';
+    return { ok: false, status: 'blocked', category: data.category || 'error', message: text, issues: [], warnings: [] };
+  }
+
+  /* 预演/构建异常的稳定失败结果：保存明确错误并禁用确认，后续普通渲染不得覆盖。 */
+  function toolboxFailureCandidate(message, options) {
+    const data = options || {};
+    const precheck = toolboxClassifyFailure({
+      category: data.category,
+      source: data.source,
+      error: data.error,
+      message: message || data.message || '预演失败，无法确认执行'
+    });
+    return {
+      ok: false,
+      error: precheck.message || message || '预演失败，无法确认执行',
+      actions: [],
+      preview: [],
+      precheck,
+      failed: true
+    };
+  }
+
+  /* 构建候选 Action 并执行一次沙箱预演，保存完整预览结果。
+   * 这是唯一允许触发候选构建与沙箱预演的入口；普通渲染只读取已保存结果。 */
+  function buildToolboxCandidate() {
+    toolboxBuildCount += 1;
+    if (!toolboxSession || !window.GeoToolbox) {
+      return { ok: false, error: '当前没有工具箱会话', actions: [], preview: [], token: null, precheck: null };
+    }
+    const token = toolboxModelToken();
+    const meta = {
+      sessionId: toolboxSessionId,
+      toolId: toolboxSession.toolId,
+      valuesKey: typeof window.GeoToolbox.valuesSnapshot === 'function'
+        ? window.GeoToolbox.valuesSnapshot(toolboxSession.values) : '',
+      version: ++toolboxPreviewSeq
+    };
+    let result;
+    try {
+      result = window.GeoToolbox.build(toolboxSession.toolId, toolboxSession.values, getDocument());
+      if (!result || typeof result !== 'object') {
+        result = toolboxFailureCandidate('候选构建未返回结果', { source: 'build' });
+      } else if (result.ok) {
+        const schemaError = toolboxSchemaErrors(result.actions);
+        if (schemaError) {
+          const precheck = toolboxClassifyFailure({
+            category: 'construction-failure',
+            source: 'schema-validation',
+            message: schemaError
+          });
+          result = {
+            ok: false,
+            error: precheck.message || schemaError,
+            actions: result.actions,
+            preview: result.preview || [],
+            precheck
+          };
+        }
+      } else {
+        const buildError = result.error || '当前选择无法生成构造';
+        const precheck = toolboxClassifyFailure({
+          category: 'construction-failure',
+          source: 'build-validation',
+          message: buildError
+        });
+        result = Object.assign({}, result, {
+          error: precheck.message || buildError,
+          precheck
+        });
+      }
+      if (result && result.ok) {
+        // 预检使用独立深拷贝快照；执行前再校验缓存 Action 与该快照完全一致，防止执行前缓存被替换
+        const actionKey = JSON.stringify(result.actions || []);
+        const trialActions = JSON.parse(actionKey);
+        const precheck = toolboxPreviewTrial(trialActions);
+        result = Object.assign({}, result, {
+          ok: !!precheck.ok,
+          error: precheck.ok ? '' : (precheck.message || '预检查未通过，无法确认执行'),
+          precheck,
+          precheckActionKey: actionKey
+        });
+      }
+    } catch (err) {
+      const detail = err && err.message ? err.message : String(err);
+      result = toolboxFailureCandidate(detail, { source: 'build', error: err });
+    }
+    return Object.assign({}, result, meta, { token });
+  }
+
+  /* 预览缓存是唯一预览来源：每次重建都产生新版本并使旧授权立即失效。 */
+  function rebuildToolboxBuilt() {
+    if (!toolboxSession || !window.GeoToolbox) {
+      toolboxBuilt = null;
+      toolboxPreviewToken = null;
+      return null;
+    }
+    invalidateToolboxAuth();
+    const candidate = buildToolboxCandidate();
+    toolboxBuilt = candidate;
+    toolboxPreviewToken = candidate && candidate.ok ? candidate.token : null;
+    return candidate;
+  }
+
+  /* 确认前对已保存预览的轻量一致性校验（不重建、不预演）：
+   * 模型令牌、会话、工具、参数快照、预览版本必须与当前状态完全一致。 */
+  function toolboxPreviewMatchesCurrent(built, token) {
+    if (!built || !built.ok || !toolboxSession || !window.GeoToolbox) return false;
+    if (built.token !== token || toolboxPreviewToken !== token) return false;
+    if (built.sessionId !== toolboxSessionId) return false;
+    if (built.toolId !== toolboxSession.toolId) return false;
+    if (built.version !== toolboxPreviewSeq) return false;
+    const valuesKey = typeof window.GeoToolbox.valuesSnapshot === 'function'
+      ? window.GeoToolbox.valuesSnapshot(toolboxSession.values) : '';
+    return built.valuesKey === valuesKey;
+  }
+
+  /* 独立防篡改校验（不依赖对外深拷贝）：缓存 Action 必须与预检时的快照完全一致。 */
+  function toolboxPreviewActionsConsistent(built) {
+    if (!built || !built.ok || !Array.isArray(built.actions)) return false;
+    if (typeof built.precheckActionKey !== 'string') return false;
+    try {
+      return JSON.stringify(built.actions) === built.precheckActionKey;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  /* 执行用 Action 从预检快照解析而来，保证实际执行与预检试跑的是同一份数据。 */
+  function toolboxPreviewExecutionActions(built) {
+    if (!toolboxPreviewActionsConsistent(built)) return null;
+    try {
+      const parsed = JSON.parse(built.precheckActionKey);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function toolboxPromptInfo() {
+    const tool = toolboxTool();
+    if (!tool) return null;
+    const doc = getDocument();
+    const shortage = window.GeoToolbox.objectShortage(tool.id, doc);
+    const pending = window.GeoToolbox.pendingStep(tool.id, toolboxSession.values);
+    if (shortage) return { text: shortage, warn: true };
+    if (pending) return { text: pending.prompt || `请选择${pending.label}`, warn: false };
+    if (toolboxBuilt && !toolboxBuilt.ok) return { text: toolboxBuilt.error || '当前选择无法生成构造', warn: true };
+    return { text: '对象与参数已齐全，请核对下方预览后点击“确认执行”。', warn: false };
+  }
+
+  function toolboxStepValueText(step, value) {
+    const raw = String(value == null ? '' : value).trim();
+    if (step.kind === 'point') return `点 ${raw.toUpperCase()}`;
+    if (step.kind === 'line') return `线 ${raw.toUpperCase()}`;
+    return raw;
+  }
+
+  function toolboxPreviewMarkup(built, pending) {
+    if (!built) return '';
+    const pc = built.precheck;
+    if (built.ok) {
+      const items = (built.preview || []).map((line) => `<div class="toolbox-preview-item">• ${escapeHtml(line)}</div>`).join('');
+      let warn = '';
+      if (pc && pc.status === 'warning' && pc.warnings && pc.warnings.length) {
+        warn = '<div class="toolbox-precheck-warn" id="toolboxPrecheckWarn">预演提示（不阻止执行）：' +
+          `${escapeHtml(pc.warnings.map((item) => item.message).join('；'))}</div>`;
+      }
+      return '<div class="toolbox-preview-title">构造预览（将执行 ' + built.actions.length + ' 个标准 Action）</div>' + items + warn;
+    }
+    if (pending) return '';
+    const attr = pc && pc.category ? ` data-precheck="${escapeHtml(pc.category)}"` : '';
+    return `<div class="toolbox-error" id="toolboxError"${attr}>${escapeHtml(built.error || '当前选择无法生成构造')}</div>`;
+  }
+
+  function toolboxStepsHtml(tool, session, pending) {
+    let html = '<div class="toolbox-steps">';
+    for (const step of tool.steps) {
+      const raw = session.values[step.key];
+      const filled = raw !== undefined && raw !== null && String(raw).trim() !== '';
+      const active = pending && pending.key === step.key;
+      html += `<div class="toolbox-step${filled ? ' done' : ''}${active ? ' active' : ''}" data-toolbox-step="${escapeHtml(step.key)}">` +
+        `<span class="toolbox-step-label">${escapeHtml(step.label)}</span>`;
+      if (step.kind === 'number') {
+        html += `<input type="text" inputmode="decimal" data-toolbox-key="${escapeHtml(step.key)}" ` +
+          `value="${escapeHtml(filled ? String(raw) : '')}" placeholder="${escapeHtml(step.placeholder || '')}" spellcheck="false" autocomplete="off">`;
+      } else if (filled) {
+        html += `<button type="button" class="toolbox-value" data-toolbox-clear="${escapeHtml(step.key)}" title="点击清除并重新选择">` +
+          `${escapeHtml(toolboxStepValueText(step, raw))}</button>`;
+      } else {
+        html += '<span class="toolbox-step-empty">未选择</span>';
+      }
+      html += '</div>';
+    }
+    return html + '</div>';
+  }
+
+  function renderToolbox() {
+    if (!els.toolboxCats || !els.toolboxPanel) return;
+    if (!window.GeoToolbox) {
+      els.toolboxCats.innerHTML = '<p class="inspector-empty">工具箱模块未加载。</p>';
+      els.toolboxPanel.classList.add('hidden');
+      els.toolboxPanel.innerHTML = '';
+      return;
+    }
+    // 整块面板重绘会清空 #toolboxMsg，旧授权条对应的授权必须随之失效
+    if (toolboxSession) invalidateToolboxAuth();
+    let catsHtml = '';
+    for (const category of window.GeoToolbox.CATEGORIES) {
+      const tools = window.GeoToolbox.toolsByCategory(category.id);
+      if (!tools.length) continue;
+      catsHtml += `<div class="toolbox-cat" data-toolbox-cat="${escapeHtml(category.id)}">` +
+        `<div class="toolbox-cat-title">${escapeHtml(category.title)}</div><div class="toolbox-tools">` +
+        tools.map((tool) => {
+          const active = toolboxSession && toolboxSession.toolId === tool.id ? ' active' : '';
+          return `<button type="button" class="toolbox-tool${active}" data-toolbox-tool="${escapeHtml(tool.id)}" ` +
+            `title="${escapeHtml(tool.description)}">${escapeHtml(tool.title)}</button>`;
+        }).join('') + '</div></div>';
+    }
+    els.toolboxCats.innerHTML = catsHtml;
+    if (els.toolboxHint) els.toolboxHint.classList.toggle('hidden', !!toolboxSession);
+    if (!toolboxSession) {
+      els.toolboxPanel.classList.add('hidden');
+      els.toolboxPanel.innerHTML = '';
+      return;
+    }
+    const tool = toolboxTool();
+    if (!tool) {
+      toolboxSession = null;
+      els.toolboxPanel.classList.add('hidden');
+      els.toolboxPanel.innerHTML = '';
+      return;
+    }
+    const built = toolboxBuilt;
+    const pending = window.GeoToolbox.pendingStep(tool.id, toolboxSession.values);
+    const prompt = toolboxPromptInfo();
+    const doc = getDocument();
+    const name = tool.newPoint ? window.GeoToolbox.suggestName(doc) : '';
+    let html = '<div class="toolbox-head"><b>' + escapeHtml(tool.title) + '</b>' +
+      '<span class="toolbox-progress">' + (pending ? '待选择：' + escapeHtml(pending.label) : '已就绪') + '</span></div>';
+    html += '<p class="toolbox-desc">' + escapeHtml(tool.description) + '</p>';
+    if (prompt) html += `<div class="toolbox-prompt${prompt.warn ? ' warn' : ''}" id="toolboxPrompt">${escapeHtml(prompt.text)}</div>`;
+    if (toolboxNotice) html += `<div class="toolbox-notice" id="toolboxNotice">${escapeHtml(toolboxNotice)}</div>`;
+    html += toolboxStepsHtml(tool, toolboxSession, pending);
+    if (tool.newPoint) html += `<div class="toolbox-note">新点将自动命名为：<b>${escapeHtml(name || '—')}</b></div>`;
+    html += '<div id="toolboxPreviewWrap">' + toolboxPreviewMarkup(built, pending) + '</div>';
+    html += '<div class="toolbox-actions">' +
+      `<button type="button" class="btn primary mini" data-toolbox-action="confirm"${built && built.ok ? '' : ' disabled'}>确认执行</button>` +
+      '<button type="button" class="btn mini" data-toolbox-action="cancel">取消</button>' +
+      '</div>';
+    html += '<div id="toolboxMsg" class="msg toolbox-msg" aria-live="polite"></div>';
+    els.toolboxPanel.innerHTML = html;
+    els.toolboxPanel.classList.remove('hidden');
+  }
+
+  function refreshToolboxDynamic() {
+    if (!toolboxSession || !els.toolboxPanel) return;
+    const tool = toolboxTool();
+    if (!tool) return;
+    const built = toolboxBuilt;
+    const pending = window.GeoToolbox.pendingStep(tool.id, toolboxSession.values);
+    const prompt = toolboxPromptInfo();
+    const promptEl = document.getElementById('toolboxPrompt');
+    if (promptEl && prompt) {
+      promptEl.textContent = prompt.text;
+      promptEl.classList.toggle('warn', !!prompt.warn);
+    }
+    const wrap = document.getElementById('toolboxPreviewWrap');
+    if (wrap) wrap.innerHTML = toolboxPreviewMarkup(built, pending);
+    const confirmBtn = els.toolboxPanel.querySelector('[data-toolbox-action="confirm"]');
+    if (confirmBtn) confirmBtn.disabled = !(built && built.ok);
+    const progressEl = els.toolboxPanel.querySelector('.toolbox-progress');
+    if (progressEl) progressEl.textContent = pending ? '待选择：' + pending.label : '已就绪';
+    els.toolboxPanel.querySelectorAll('.toolbox-step').forEach((row) => {
+      const key = row.dataset.toolboxStep;
+      const raw = toolboxSession.values[key];
+      const filled = raw !== undefined && raw !== null && String(raw).trim() !== '';
+      row.classList.toggle('done', filled);
+      row.classList.toggle('active', !!pending && pending.key === key);
+    });
+  }
+
+  function dropToolboxSession(refreshCanvas) {
+    invalidateToolboxAuth({ purge: true });
+    toolboxSessionId = 0;
+    const hadSession = !!toolboxSession;
+    const cleared = window.GeoToolbox && typeof window.GeoToolbox.clearedSessionState === 'function'
+      ? window.GeoToolbox.clearedSessionState()
+      : { session: null, built: null, notice: '', previewToken: null };
+    toolboxSession = cleared.session;
+    toolboxBuilt = cleared.built;
+    toolboxNotice = cleared.notice;
+    toolboxPreviewToken = cleared.previewToken;
+    if (els.stage) {
+      // 先同步移除画布 overlay，避免任何调用路径留下旧高亮
+      els.stage.querySelectorAll('.toolbox-preview-layer').forEach((node) => node.remove());
+      if (!state.create.mode && !state.guidePick) els.stage.style.cursor = 'grab';
+    }
+    if (els.toolboxPanel) renderToolbox();
+    if (hadSession && refreshCanvas !== false && els.stage) render();
+    return hadSession;
+  }
+
+  function cancelToolboxSession(reason) {
+    if (!toolboxSession) return;
+    dropToolboxSession(false);
+    render();
+    if (reason) toast(reason);
+  }
+
+  function startToolboxTool(toolId) {
+    if (!window.GeoToolbox) return;
+    const tool = window.GeoToolbox.getTool(toolId);
+    if (!tool) return;
+    if (toolboxSession && toolboxSession.toolId === toolId) {
+      cancelToolboxSession('已取消工具箱工具');
+      return;
+    }
+    invalidateToolboxAuth({ purge: true });
+    if (state.create.mode) cancelCreateMode();
+    if (guideSession) {
+      guideSession = null;
+      state.guidePick = null;
+      renderGuideSession();
+    }
+    state.guidePick = null;
+    toolboxSession = window.GeoToolbox.createSession(toolId, getDocument());
+    toolboxSessionId = ++toolboxSessionSeq;
+    toolboxBuilt = null;
+    toolboxNotice = '';
+    toolboxPreviewToken = null;
+    state.selection = null;
+    state.hoverVertex = null;
+    els.stage.style.cursor = 'crosshair';
+    rebuildToolboxBuilt();
+    renderToolbox();
+    render();
+    toast(`工具箱：${tool.title}`);
+  }
+
+  function setToolboxValue(key, value, fromInput) {
+    if (!toolboxSession) return;
+    const previous = toolboxSession.values[key];
+    const changed = String(previous == null ? '' : previous) !== String(value == null ? '' : value);
+    toolboxSession.values[key] = value;
+    if (changed) {
+      // 参数变化是一次有效交互：失效旧授权并重建预览一次；未变化不重复构建
+      invalidateToolboxAuth();
+      rebuildToolboxBuilt();
+    }
+    if (fromInput) {
+      toolboxNotice = '';
+      const notice = document.getElementById('toolboxNotice');
+      if (notice) notice.remove();
+    }
+    refreshToolboxDynamic();
+    render();
+  }
+
+  function clearToolboxValue(key) {
+    if (!toolboxSession) return;
+    toolboxSession.values[key] = '';
+    toolboxNotice = '';
+    invalidateToolboxAuth();
+    rebuildToolboxBuilt();
+    renderToolbox();
+    render();
+  }
+
+  function toolboxPointHits(sx, sy, pos) {
+    const hits = [];
+    for (const name of state.points.keys()) {
+      if (!replayPointVisible(name)) continue;
+      const v = pos.get(name);
+      if (!v) continue;
+      const sc = screen(v);
+      const d = Math.hypot(sx - sc.x, sy - sc.y);
+      if (d <= 14) hits.push({ name, d });
+    }
+    hits.sort((x, y) => x.d - y.d);
+    return hits;
+  }
+
+  function toolboxEdgeHits(sx, sy, pos) {
+    const raw = buildEdges(pos)
+      .filter((edge) => replayShapeVisible(edge.shape))
+      .map((edge) => ({
+        a: edge.a,
+        b: edge.b,
+        d: distToSegment(sx, sy, edge.x1, edge.y1, edge.x2, edge.y2)
+      }))
+      .filter((edge) => edge.d <= 9);
+    // 同一无向端点对（AB/BA、多边形边与显式线段）只保留一个候选；不同几何的候选保留用于歧义判断
+    if (window.GeoToolbox && typeof window.GeoToolbox.dedupeLineHits === 'function') {
+      return window.GeoToolbox.dedupeLineHits(raw);
+    }
+    return raw.sort((x, y) => x.d - y.d);
+  }
+
+  function handleToolboxCanvasClick(sx, sy, pos) {
+    if (!toolboxSession || !window.GeoToolbox) return false;
+    const tool = toolboxTool();
+    if (!tool) return false;
+    if (tool.id === 'point') {
+      const hit = findNearestPoint(sx, sy, pos);
+      if (hit) {
+        toolboxNotice = `这里已有点 ${hit.name}，请在空白处点击放置新点。`;
+        renderToolbox();
+        render();
+        return true;
+      }
+      const m = createMathPoint(sx, sy);
+      toolboxSession.values.x = fmt(m.x, 4);
+      toolboxSession.values.y = fmt(m.y, 4);
+      toolboxNotice = '';
+      invalidateToolboxAuth();
+      rebuildToolboxBuilt();
+      renderToolbox();
+      render();
+      return true;
+    }
+    const doc = getDocument();
+    const shortage = window.GeoToolbox.objectShortage(tool.id, doc);
+    if (shortage) {
+      toolboxNotice = shortage;
+      renderToolbox();
+      render();
+      return true;
+    }
+    const pending = window.GeoToolbox.pendingStep(tool.id, toolboxSession.values);
+    if (!pending) {
+      toolboxNotice = '对象已经选齐，请点击“确认执行”提交，或点击“取消”。';
+      renderToolbox();
+      render();
+      return true;
+    }
+    if (pending.kind === 'number') {
+      toolboxNotice = `请先在工具箱中填写「${pending.label}」，或点击已选对象重新选择。`;
+      renderToolbox();
+      const input = els.toolboxPanel && els.toolboxPanel.querySelector(`[data-toolbox-key="${pending.key}"]`);
+      if (input) input.focus();
+      return true;
+    }
+    if (pending.kind === 'point') {
+      const hits = toolboxPointHits(sx, sy, pos);
+      if (!hits.length) {
+        toolboxNotice = '这里没有已有点，请点击画布上的点（可先用「点」工具创建新的点）。';
+        renderToolbox();
+        render();
+        return true;
+      }
+      if (hits.length > 1 && Math.abs(hits[1].d - hits[0].d) < 2) {
+        toolboxNotice = '此处有多个点重叠，请放大或移动画布后选择更清晰的位置。';
+        renderToolbox();
+        render();
+        return true;
+      }
+      const hit = hits[0];
+      const used = tool.steps
+        .filter((s) => s.kind === 'point' && s.key !== pending.key)
+        .map((s) => String(toolboxSession.values[s.key] || '').toUpperCase());
+      if (used.includes(hit.name.toUpperCase())) {
+        toolboxNotice = `点 ${hit.name} 已经被选择，请选择另一个点。`;
+        renderToolbox();
+        render();
+        return true;
+      }
+      toolboxSession.values[pending.key] = hit.name;
+      toolboxNotice = '';
+      invalidateToolboxAuth();
+      rebuildToolboxBuilt();
+      renderToolbox();
+      render();
+      return true;
+    }
+    if (pending.kind === 'line') {
+      const hits = toolboxEdgeHits(sx, sy, pos);
+      if (!hits.length) {
+        toolboxNotice = '这里没有可选的线段/直线/射线，请点击已有线段或直线（可先用「线段」「直线」工具创建）。';
+        renderToolbox();
+        render();
+        return true;
+      }
+      if (hits.length > 1 && Math.abs(hits[1].d - hits[0].d) < 2) {
+        toolboxNotice = '此处有多条线重叠，请点击更容易区分的位置。';
+        renderToolbox();
+        render();
+        return true;
+      }
+      const pair = `${hits[0].a}${hits[0].b}`;
+      const normPair = (text) => String(text || '').replace(/[^A-Za-z]/g, '').split('').sort().join('').toUpperCase();
+      const want = normPair(pair);
+      const used = tool.steps
+        .filter((s) => s.kind === 'line' && s.key !== pending.key)
+        .map((s) => normPair(toolboxSession.values[s.key]));
+      if (used.includes(want)) {
+        toolboxNotice = '两条线不能相同，请选择另一条。';
+        renderToolbox();
+        render();
+        return true;
+      }
+      toolboxSession.values[pending.key] = pair;
+      toolboxNotice = '';
+      invalidateToolboxAuth();
+      rebuildToolboxBuilt();
+      renderToolbox();
+      render();
+      return true;
+    }
+    return true;
+  }
+
+  function toolboxConfirm(allowRedefine, pendingActions, pendingToken, pendingAuth) {
+    if (!toolboxSession) {
+      if (pendingActions) toast('该授权已失效，请重新选择工具并重新确认');
+      return;
+    }
+    const tool = toolboxTool();
+    if (!tool) {
+      if (pendingActions) toast('该授权已失效，请重新选择工具并重新确认');
+      return;
+    }
+    const msgEl = document.getElementById('toolboxMsg');
+    const staleText = '模型已变化或原预览已失效，请重新选择工具并重新构造';
+    const expiredText = '该授权已失效，请重新选择工具并重新确认';
+    const rejectStale = () => {
+      if (msgEl) msgEl.textContent = staleText;
+      toast(staleText);
+      dropToolboxSession(false);
+      render();
+    };
+    const currentToken = toolboxModelToken();
+    let actions = null;
+    let actionToken = null;
+    if (pendingActions) {
+      // 授权回调必须重新校验绑定：会话、工具、版本、参数、候选 Action、模型令牌任一变化都拒绝。
+      // createPreviewBinding 会把 sessionId/modelToken 规范化为字符串，这里比较前同样规范化，
+      // 避免数字/字符串类型差异导致有效授权被误判失效。
+      const sameSession = !!(pendingAuth && toolboxSession &&
+        String(pendingAuth.sessionId) === String(toolboxSessionId) &&
+        String(pendingAuth.toolId) === String(toolboxSession.toolId));
+      if (!sameSession) {
+        toast(expiredText);
+        return;
+      }
+      if ((pendingAuth && String(pendingAuth.modelToken) !== String(currentToken)) ||
+        (pendingToken !== undefined && pendingToken !== null && String(pendingToken) !== String(currentToken))) {
+        rejectStale();
+        return;
+      }
+      if (!toolboxAuthMatches(pendingAuth, pendingActions, currentToken)) {
+        toast(expiredText);
+        return;
+      }
+      // 复用已保存的预览结果：不再重建或重复预演；只校验预览缓存仍对应当前会话/参数/模型，
+      // 且待执行 Action 与预检快照、预览 Action 完全一致
+      const stored = toolboxBuilt;
+      const storedActions = stored && Array.isArray(stored.actions) ? stored.actions : [];
+      const previewActionsEqual = window.GeoToolbox && typeof window.GeoToolbox.actionsEqual === 'function'
+        ? window.GeoToolbox.actionsEqual(pendingActions, storedActions)
+        : JSON.stringify(pendingActions || []) === JSON.stringify(storedActions);
+      let pendingActionKey = null;
+      try { pendingActionKey = JSON.stringify(pendingActions || []); } catch (err) { pendingActionKey = null; }
+      if (!toolboxPreviewMatchesCurrent(stored, currentToken) ||
+        !toolboxPreviewActionsConsistent(stored) ||
+        !previewActionsEqual || pendingActionKey === null ||
+        !stored || pendingActionKey !== stored.precheckActionKey) {
+        toast(expiredText);
+        return;
+      }
+      actions = pendingActions.slice();
+      actionToken = pendingToken === undefined || pendingToken === null ? currentToken : pendingToken;
+    } else {
+      const stored = toolboxBuilt;
+      if (!stored) {
+        rejectStale();
+        return;
+      }
+      if (!stored.ok) {
+        const text = stored.error || '当前选择无法生成构造';
+        if (msgEl) msgEl.textContent = text;
+        toast(text);
+        return;
+      }
+      // 复用已保存的预览结果：只检查模型令牌、会话、参数快照与预览版本，不重复构建/预演
+      if (!toolboxPreviewMatchesCurrent(stored, currentToken)) {
+        rejectStale();
+        return;
+      }
+      // 独立一致性保护：预检快照必须与缓存 Action 一致；执行 Action 直接取自已固化的预检快照
+      const execActions = toolboxPreviewExecutionActions(stored);
+      if (!execActions) {
+        rejectStale();
+        return;
+      }
+      actions = execActions;
+      actionToken = stored.token;
+    }
+    if (msgEl) msgEl.innerHTML = '';
+    // 新一轮主确认会作废此前所有工具箱授权条；授权条绑定的版本号在其后重新捕获
+    if (!pendingActions) invalidateToolboxAuth();
+    toolboxExecuting = true;
+    let res;
+    try {
+      res = executeActions(actions, {
+        label: `工具箱：${tool.title}`,
+        atomic: true,
+        allowRedefine: allowRedefine === true,
+        fitOnFirst: false
+      });
+    } finally {
+      toolboxExecuting = false;
+    }
+    if (res.errors.length) {
+      if (msgEl) msgEl.textContent = res.errors.map((error) => error.error).join('；');
+      const authBinding = toolboxCurrentAuthBinding(actions, actionToken);
+      const redefineId = offerRedefine(res, msgEl, () =>
+        toolboxConfirm(true, actions, actionToken, authBinding));
+      if (redefineId) toolboxAuthIds.add(redefineId);
+      const paramId = offerParamAuth(res, msgEl);
+      if (paramId) toolboxParamAuthIds.add(paramId);
+      toast(res.needConfirm ? '改写已有点需要确认' : (res.errors[0].error || '执行失败'));
+      refreshToolboxDynamic();
+      return;
+    }
+    toast((res.added && res.added[0]) || `已执行：${tool.title}`);
+    invalidateToolboxAuth({ purge: true });
+    toolboxSession = null;
+    toolboxSessionId = 0;
+    toolboxBuilt = null;
+    toolboxNotice = '';
+    toolboxPreviewToken = null;
+    if (els.stage && !state.create.mode && !state.guidePick) els.stage.style.cursor = 'grab';
+    renderToolbox();
+    refresh();
+  }
+
+  function bindToolboxEvents() {
+    if (els.toolboxCats) {
+      els.toolboxCats.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-toolbox-tool]');
+        if (btn) startToolboxTool(btn.dataset.toolboxTool);
+      });
+    }
+    if (els.toolboxPanel) {
+      els.toolboxPanel.addEventListener('click', (e) => {
+        const clear = e.target.closest('[data-toolbox-clear]');
+        if (clear) {
+          clearToolboxValue(clear.dataset.toolboxClear);
+          return;
+        }
+        const action = e.target.closest('[data-toolbox-action]');
+        if (!action) return;
+        if (action.dataset.toolboxAction === 'confirm') toolboxConfirm();
+        else if (action.dataset.toolboxAction === 'cancel') cancelToolboxSession('已取消工具箱操作');
+      });
+      els.toolboxPanel.addEventListener('input', (e) => {
+        const input = e.target.closest('[data-toolbox-key]');
+        if (!input || !toolboxSession) return;
+        setToolboxValue(input.dataset.toolboxKey, input.value, true);
+      });
+      els.toolboxPanel.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter') return;
+        const input = e.target.closest('[data-toolbox-key]');
+        if (!input) return;
+        e.preventDefault();
+        toolboxConfirm();
+      });
+    }
+  }
+
+  function drawToolboxPreview(pos) {
+    if (!toolboxSession || !window.GeoToolbox) return '';
+    const tool = toolboxTool();
+    if (!tool) return '';
+    let out = '<g class="toolbox-preview-layer" pointer-events="none">';
+    for (const step of tool.steps) {
+      const raw = toolboxSession.values[step.key];
+      if (step.kind === 'point' && raw) {
+        const P = pos.get(String(raw).toUpperCase());
+        if (!P) continue;
+        const sc = screen(P);
+        out += `<circle cx="${px(sc.x)}" cy="${px(sc.y)}" r="11" fill="none" stroke="#4f46e5" stroke-width="2.4" stroke-dasharray="4 3"/>`;
+      } else if (step.kind === 'line' && raw) {
+        const pair = String(raw).replace(/[^A-Za-z]/g, '').toUpperCase();
+        if (pair.length !== 2) continue;
+        const A = pos.get(pair[0]);
+        const B = pos.get(pair[1]);
+        if (!A || !B) continue;
+        const sa = screen(A);
+        const sb = screen(B);
+        out += `<line x1="${px(sa.x)}" y1="${px(sa.y)}" x2="${px(sb.x)}" y2="${px(sb.y)}" stroke="#4f46e5" stroke-width="6" stroke-linecap="round" opacity="0.28"/>`;
+      }
+    }
+    if (tool.id === 'point') {
+      const x = window.GeoToolbox.parseNumber(toolboxSession.values.x);
+      const y = window.GeoToolbox.parseNumber(toolboxSession.values.y);
+      if (x.ok && y.ok) {
+        const sc = screen({ x: x.value, y: y.value });
+        const name = window.GeoToolbox.suggestName(getDocument()) || '?';
+        out += `<circle cx="${px(sc.x)}" cy="${px(sc.y)}" r="7" fill="#eef2ff" stroke="#4f46e5" stroke-width="2" stroke-dasharray="3 3"/>`;
+        out += `<text x="${px(sc.x + 12)}" y="${px(sc.y - 10)}" font-size="12" fill="#4338ca">新点 ${escapeHtml(name)}</text>`;
+      }
+    }
+    out += '</g>';
+    return out;
+  }
+
   /* ---------------- 引导式构造界面 ---------------- */
 
   function renderGuideOps() {
@@ -7869,6 +9057,7 @@
 
   function startGuide(opId) {
     if (!window.GeoGuide) return;
+    if (toolboxSession) dropToolboxSession();
     guideSession = window.GeoGuide.createSession(opId, getDocument());
     if (!guideSession) return;
     state.guidePick = null;
@@ -8105,6 +9294,7 @@
         const tool = btn.dataset.tool;
         if (tool === 'select') {
           cancelCreateMode();
+          if (toolboxSession) dropToolboxSession();
           state.guidePick = null;
           guideSession = null;
           els.stage.style.cursor = 'grab';
@@ -8231,6 +9421,7 @@
     if (els.projectName) {
       els.projectName.addEventListener('input', () => {
         state.meta.name = els.projectName.value.trim() || '未命名项目';
+        touchProjectUpdatedAt();
         scheduleAutosave();
         updateToolbar();
       });
@@ -8814,6 +10005,9 @@
       modeTabs: document.getElementById('modeTabs'),
       guideOps: document.getElementById('guideOps'),
       guideSession: document.getElementById('guideSession'),
+      toolboxCats: document.getElementById('toolboxCats'),
+      toolboxPanel: document.getElementById('toolboxPanel'),
+      toolboxHint: document.getElementById('toolboxHint'),
       guideRecommendHint: document.getElementById('guideRecommendHint'),
       guideRecommendLink: document.getElementById('guideRecommendLink'),
       recommendPanel: document.getElementById('recommendPanel'),
@@ -8849,6 +10043,7 @@
     reorganizeWorkspace();
     cacheDom();
     bindEvents();
+    bindToolboxEvents();
     bindShellEvents();
     syncControls();
     resizeStage();
@@ -8868,6 +10063,7 @@
     renderQuickForm();
     initHistory();
     renderGuideOps();
+    renderToolbox();
     renderRecommendations();
     renderCode();
     refresh();
@@ -8875,6 +10071,15 @@
     const ro = new ResizeObserver(() => resizeStage());
     ro.observe(els.stageWrap);
     window.addEventListener('resize', resizeStage);
+
+    const flushPendingAutosave = () => {
+      try { autosave.flush(); } catch (err) { /* 存储错误不应阻断卸载 */ }
+    };
+    window.addEventListener('pagehide', flushPendingAutosave);
+    window.addEventListener('beforeunload', flushPendingAutosave);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushPendingAutosave();
+    });
 
     window.GeoApp = {
       version: window.GeoCore ? window.GeoCore.VERSION : '2.0.0',
@@ -8885,6 +10090,27 @@
       isDraggablePoint(name) {
         const point = state.points.get(name);
         return !!point && isDraggablePoint(point);
+      },
+      toolboxState() {
+        const session = toolboxSession ? {
+          toolId: toolboxSession.toolId,
+          values: cloneToolboxDiagnostic(toolboxSession.values) || {}
+        } : null;
+        let built = null;
+        if (toolboxBuilt) {
+          // 对外诊断数据与内部缓存完全隔离：深拷贝 Actions/预览/预检等嵌套对象
+          built = {
+            ok: !!toolboxBuilt.ok,
+            error: toolboxBuilt.error || null,
+            actions: cloneToolboxDiagnostic(toolboxBuilt.actions || []) || [],
+            preview: cloneToolboxDiagnostic(toolboxBuilt.preview || []) || [],
+            precheck: toolboxBuilt.precheck ? cloneToolboxDiagnostic(toolboxBuilt.precheck) : null
+          };
+        }
+        return { session, built };
+      },
+      toolboxDiagnostics() {
+        return { buildCalls: toolboxBuildCount, trialCalls: toolboxTrialCount };
       },
       parseText(text) {
         return window.GeoDSL ? window.GeoDSL.parse(text, getDocument()) : { actions: [], errors: [] };

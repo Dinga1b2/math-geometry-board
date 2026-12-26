@@ -69,6 +69,13 @@
           </div>
         </section>
 
+        <section class="card toolbox-card" id="toolboxCard">
+          <div class="card-title">可视化工具箱 <span class="tag">点选构造</span></div>
+          <div id="toolboxCats" class="toolbox-cats"></div>
+          <div id="toolboxPanel" class="toolbox-panel hidden" aria-live="polite"></div>
+          <p id="toolboxHint" class="hint">选择工具后按提示在画布上点选对象或填写参数；点击“确认执行”后才会写入画布。</p>
+        </section>
+
         <section class="card nl-card experimental">
           <div class="card-title">自然语言构造 <span class="tag">实验性</span></div>
           <textarea id="nlInput" class="nl-input" rows="3" placeholder="例：圆O的半径为3。AB是圆O的弦，AB=2√5。OC是半径，OC⊥AB于D。"></textarea>
@@ -465,6 +472,7 @@
 <script src="js/nl/nl-actions.js"></script>
 <script src="js/core/dsl.js"></script>
 <script src="js/guide/guide.js"></script>
+<script src="js/toolbox/toolbox.js"></script>
 <script src="js/intelligence/rules.js"></script>
 <script src="js/intelligence/recommender.js"></script>
 <script src="js/codegen/python.js"></script>

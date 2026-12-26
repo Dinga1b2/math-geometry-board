@@ -32,6 +32,7 @@
     const key = config.key || 'nl2geometry.autosave.v2';
     const delay = Number.isFinite(config.delay) ? config.delay : 600;
     let timer = null;
+    let pending = false;
 
     const report = (err) => {
       if (typeof config.onError === 'function') {
@@ -67,12 +68,14 @@
       },
 
       saveNow() {
+        pending = false;
         const payload = typeof config.build === 'function' ? config.build() : null;
         if (!payload) return false;
         return api.write(payload);
       },
 
       schedule() {
+        pending = true;
         if (timer) clearTimeout(timer);
         timer = setTimeout(() => {
           timer = null;
@@ -80,9 +83,18 @@
         }, delay);
       },
 
+      /* 页面隐藏/卸载前立即落盘尚未保存的自动保存内容（仅在有挂起修改时写入）。 */
+      flush() {
+        if (!pending) return false;
+        if (timer) clearTimeout(timer);
+        timer = null;
+        return api.saveNow();
+      },
+
       cancel() {
         if (timer) clearTimeout(timer);
         timer = null;
+        pending = false;
       },
 
       clear() {

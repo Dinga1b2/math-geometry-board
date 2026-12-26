@@ -82,6 +82,24 @@ test('Node 环境下载安全返回 false', () => {
   assert(GeoStorage.downloadText('a.txt', 'hello') === false);
 });
 
+test('自动保存 flush 仅在有挂起修改时立即落盘', () => {
+  const store = new Map();
+  mockStorage(store);
+  let builds = 0;
+  const autosave = GeoStorage.createAutosave({
+    key: 'test.flush',
+    delay: 1000,
+    build: () => ({ value: ++builds })
+  });
+  assert(autosave.flush() === false, '无挂起修改时 flush 不应写入');
+  assert(autosave.read() === null);
+  autosave.schedule();
+  assert(autosave.flush() === true, '有挂起修改时 flush 应立即写入');
+  const data = autosave.read();
+  assert(data && data.value === 1, JSON.stringify(data));
+  assert(autosave.flush() === false, 'flush 后不应重复写入');
+});
+
 console.log('\n' + (failures.length ? `${failures.length} FAILURE(S)` : 'ALL PASS') + `  (${passed} passed)`);
 if (failures.length) {
   failures.forEach((f) => console.error(f.name + '\n' + (f.err && f.err.stack ? f.err.stack : f.err)));

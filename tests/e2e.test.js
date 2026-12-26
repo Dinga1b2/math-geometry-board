@@ -971,6 +971,2402 @@ function assert(cond, message) {
     check('画布入口与命令入口得到等价图形', sameGeometry,
       JSON.stringify({ canvasInfo, commandInfo }));
 
+    /* ---------- 可视化构造工具箱 ---------- */
+    const toolboxLayout = await page.evaluate(() => ({
+      cats: [...document.querySelectorAll('#toolboxCats .toolbox-cat-title')].map((e) => e.textContent.trim()),
+      tools: [...document.querySelectorAll('#toolboxCats [data-toolbox-tool]')].map((e) => e.dataset.toolboxTool),
+      hasParallelLine: !!document.querySelector('[data-toolbox-tool="parallelLine"]')
+    }));
+    check('工具箱按类别展示已支持工具且不展示不支持的平行线',
+      JSON.stringify(toolboxLayout.cats) === JSON.stringify(['基础对象', '几何操作', '条件设置']) &&
+      JSON.stringify(toolboxLayout.tools) === JSON.stringify([
+        'point', 'segment', 'line', 'circle', 'triangle',
+        'midpoint', 'median', 'altitude', 'bisector', 'perpLine',
+        'length', 'angle', 'parallel', 'perpendicular'
+      ]) && !toolboxLayout.hasParallelLine,
+      JSON.stringify(toolboxLayout));
+
+    const tbMathScreen = async (x, y) => page.evaluate(({ x, y }) => {
+      const rect = document.getElementById('stage').getBoundingClientRect();
+      const view = window.GeoApp.state.view;
+      return {
+        x: rect.left + (x - view.cx) * view.scale + rect.width / 2,
+        y: rect.top + rect.height / 2 - (y - view.cy) * view.scale
+      };
+    }, { x, y });
+    const tbPointScreen = async (name) => page.evaluate((name) => {
+      const rect = document.getElementById('stage').getBoundingClientRect();
+      const pos = window.GeoApp.getPositions()[name];
+      const view = window.GeoApp.state.view;
+      return {
+        x: rect.left + (pos.x - view.cx) * view.scale + rect.width / 2,
+        y: rect.top + rect.height / 2 - (pos.y - view.cy) * view.scale
+      };
+    }, name);
+
+    // 1) 点工具：画布点击只生成预览，确认后才提交，可撤销
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.state.view = { cx: 0, cy: 0, scale: 50 };
+      api.refresh();
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="point"]').click();
+    await page.waitForTimeout(120);
+    const tbPointPrompt = await page.evaluate(() => document.getElementById('toolboxPanel').textContent.replace(/\s+/g, ' '));
+    const tbBlank = await tbMathScreen(1.5, 2);
+    await page.mouse.click(tbBlank.x, tbBlank.y);
+    await page.waitForTimeout(180);
+    const tbPointBefore = await page.evaluate(() => {
+      const info = window.GeoApp.toolboxState();
+      return {
+        points: window.GeoApp.state.points.size,
+        enabled: !document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]').disabled,
+        preview: document.getElementById('toolboxPreviewWrap').textContent.replace(/\s+/g, ' '),
+        inputs: [...document.querySelectorAll('#toolboxPanel [data-toolbox-key]')].map((i) => i.value),
+        actions: info.built && info.built.actions,
+        values: info.session && info.session.values
+      };
+    });
+    check('工具箱点工具：画布点击生成预览且确认前不提交',
+      /画布空白处/.test(tbPointPrompt) && tbPointBefore.points === 0 && tbPointBefore.enabled &&
+      tbPointBefore.inputs.length === 2 && tbPointBefore.inputs.every((v) => v !== '') &&
+      /点 [A-Z]/.test(tbPointBefore.preview) &&
+      tbPointBefore.actions && tbPointBefore.actions.length === 1 && tbPointBefore.actions[0].type === 'createPoint',
+      JSON.stringify({ prompt: tbPointPrompt, before: tbPointBefore }));
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(250);
+    const tbPointAfter = await page.evaluate(() => ({
+      points: [...window.GeoApp.state.points.keys()],
+      types: ((window.GeoApp.lastActionBatch() || {}).actions || []).map((a) => a.type),
+      last: ((window.GeoApp.lastActionBatch() || {}).actions || []),
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden')
+    }));
+    check('工具箱确认后才执行 Action，预览与实际执行一致',
+      tbPointAfter.points.join('') === 'A' && tbPointAfter.hidden &&
+      JSON.stringify(tbPointAfter.types) === JSON.stringify(['createPoint']) &&
+      JSON.stringify(tbPointAfter.last) === JSON.stringify(tbPointBefore.actions),
+      JSON.stringify({ before: tbPointBefore.actions, after: tbPointAfter }));
+    await page.locator('#undoBtn').click();
+    await page.waitForTimeout(220);
+    check('工具箱构造可通过撤销恢复', await page.evaluate(() => window.GeoApp.state.points.size === 0));
+
+    // 2) 线段工具：点选对象、重复选择提示、预览与 Guide 一致
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (-3,-1)\n点 B (3,-1)\n点 C (0,2)', {});
+      api.state.view = { cx: 0, cy: 0, scale: 50 };
+      api.refresh();
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="segment"]').click();
+    await page.waitForTimeout(120);
+    const tbSegPrompt = await page.locator('#toolboxPrompt').textContent();
+    const tbA = await tbPointScreen('A');
+    const tbB = await tbPointScreen('B');
+    await page.mouse.click(tbA.x, tbA.y);
+    await page.waitForTimeout(120);
+    await page.mouse.click(tbA.x, tbA.y);
+    await page.waitForTimeout(120);
+    const tbSegDup = await page.locator('#toolboxPanel').textContent();
+    await page.mouse.click(tbB.x, tbB.y);
+    await page.waitForTimeout(150);
+    const tbSegBefore = await page.evaluate(() => {
+      const info = window.GeoApp.toolboxState();
+      return {
+        enabled: !document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]').disabled,
+        preview: document.getElementById('toolboxPreviewWrap').textContent.replace(/\s+/g, ' '),
+        actions: info.built && info.built.actions,
+        shapes: window.GeoApp.state.shapes.length
+      };
+    });
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(250);
+    const tbSegAfter = await page.evaluate(() => ({
+      shapes: window.GeoApp.state.shapes.map((s) => ({ type: s.type, a: s.a, b: s.b })),
+      last: ((window.GeoApp.lastActionBatch() || {}).actions || [])
+    }));
+    check('工具箱线段工具：点选对象、重复选择给出提示、确认后创建线段',
+      /第一个端点/.test(tbSegPrompt) && /已经被选择/.test(tbSegDup) &&
+      tbSegBefore.enabled && tbSegBefore.shapes === 0 && /线段 AB/.test(tbSegBefore.preview) &&
+      JSON.stringify(tbSegBefore.actions) === JSON.stringify([{ type: 'createSegment', a: 'A', b: 'B' }]) &&
+      tbSegAfter.shapes.some((s) => s.type === 'segment' && s.a === 'A' && s.b === 'B') &&
+      JSON.stringify(tbSegAfter.last) === JSON.stringify(tbSegBefore.actions),
+      JSON.stringify({ prompt: tbSegPrompt, dup: tbSegDup.slice(0, 120), before: tbSegBefore, after: tbSegAfter }));
+
+    // 3) 对象不足：三角形至少需要 3 个点，先提示而不是继续
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (-2,0)\n点 B (2,0)', {});
+      api.state.view = { cx: 0, cy: 0, scale: 50 };
+      api.refresh();
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="triangle"]').click();
+    await page.waitForTimeout(120);
+    const tbShort = await page.evaluate(() => ({
+      prompt: document.getElementById('toolboxPanel').textContent.replace(/\s+/g, ' '),
+      enabled: !document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]').disabled,
+      built: (window.GeoApp.toolboxState().built || {}).ok
+    }));
+    check('工具箱对象不足时给出清晰提示且不可确认',
+      /至少需要 3 个已有点，当前只有 2 个/.test(tbShort.prompt) && !tbShort.enabled && tbShort.built === false,
+      JSON.stringify(tbShort));
+
+    // 4) 圆工具：参数输入、非法参数提示、确认后创建圆
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 O (0,0)', {});
+      api.state.view = { cx: 0, cy: 0, scale: 50 };
+      api.refresh();
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="circle"]').click();
+    await page.waitForTimeout(120);
+    const tbO = await tbPointScreen('O');
+    await page.mouse.click(tbO.x, tbO.y);
+    await page.waitForTimeout(150);
+    const tbRadius = page.locator('#toolboxPanel [data-toolbox-key="radius"]');
+    await tbRadius.fill('0');
+    await page.waitForTimeout(120);
+    const tbBadRadius = await page.evaluate(() => ({
+      text: document.getElementById('toolboxPreviewWrap').textContent.replace(/\s+/g, ' '),
+      enabled: !document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]').disabled,
+      shapes: window.GeoApp.state.shapes.length
+    }));
+    await tbRadius.fill('2');
+    await page.waitForTimeout(150);
+    const tbCircleBefore = await page.evaluate(() => {
+      const info = window.GeoApp.toolboxState();
+      return {
+        text: document.getElementById('toolboxPreviewWrap').textContent.replace(/\s+/g, ' '),
+        enabled: !document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]').disabled,
+        shapes: window.GeoApp.state.shapes.length,
+        actions: info.built && info.built.actions
+      };
+    });
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(250);
+    const tbCircleAfter = await page.evaluate(() => ({
+      circles: window.GeoApp.state.shapes.filter((s) => s.type === 'circle').map((s) => ({ center: s.center, r: s.r })),
+      last: ((window.GeoApp.lastActionBatch() || {}).actions || [])
+    }));
+    check('工具箱圆工具：填写参数、非法参数提示与确认执行',
+      /大于 0/.test(tbBadRadius.text) && !tbBadRadius.enabled && tbBadRadius.shapes === 0 &&
+      tbCircleBefore.enabled && tbCircleBefore.shapes === 0 && /圆 O，半径 2/.test(tbCircleBefore.text) &&
+      tbCircleAfter.circles.some((c) => c.center === 'O' && Math.abs(c.r - 2) < 1e-9) &&
+      tbCircleAfter.last.some((a) => a.type === 'createCircle' && a.center === 'O' && Math.abs(a.radius - 2) < 1e-9),
+      JSON.stringify({ bad: tbBadRadius, before: tbCircleBefore, after: tbCircleAfter }));
+
+    // 5) 复合操作（角平分线）：预览两个 Action，确认后由既有 ActionEngine 执行
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (-3,-1)\n点 B (3,-1)\n点 C (0,2)', {});
+      api.state.view = { cx: 0, cy: 0, scale: 50 };
+      api.refresh();
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="bisector"]').click();
+    await page.waitForTimeout(120);
+    for (const name of ['A', 'B', 'C']) {
+      const p = await tbPointScreen(name);
+      await page.mouse.click(p.x, p.y);
+      await page.waitForTimeout(110);
+    }
+    const tbBisBefore = await page.evaluate(() => {
+      const info = window.GeoApp.toolboxState();
+      return {
+        enabled: !document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]').disabled,
+        preview: document.getElementById('toolboxPreviewWrap').textContent.replace(/\s+/g, ' '),
+        actions: info.built && info.built.actions
+      };
+    });
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(260);
+    const tbBisAfter = await page.evaluate(() => ({
+      types: ((window.GeoApp.lastActionBatch() || {}).actions || []).map((a) => a.type),
+      dType: window.GeoApp.state.points.get('D') && window.GeoApp.state.points.get('D').type,
+      rays: window.GeoApp.state.shapes.filter((s) => s.type === 'ray').map((s) => s.a + s.b)
+    }));
+    check('工具箱复合操作（角平分线）：预览与执行一致且复用 ActionEngine',
+      tbBisBefore.enabled && /角平分/.test(tbBisBefore.preview) &&
+      tbBisBefore.actions && tbBisBefore.actions.map((a) => a.type).join(',') === 'createBisectorPoint,createRay' &&
+      tbBisAfter.types.join(',') === 'createBisectorPoint,createRay' &&
+      tbBisAfter.dType === 'bisectorPt' && tbBisAfter.rays.includes('AD'),
+      JSON.stringify({ before: tbBisBefore, after: tbBisAfter }));
+
+    // 6) 条件设置-长度：改写已有 fixed 点必须走确认条，确认后才移动点
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (0,0)\n点 B (3,0)', {});
+      api.state.view = { cx: 0, cy: 0, scale: 50 };
+      api.refresh();
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="length"]').click();
+    await page.waitForTimeout(120);
+    for (const name of ['A', 'B']) {
+      const p = await tbPointScreen(name);
+      await page.mouse.click(p.x, p.y);
+      await page.waitForTimeout(110);
+    }
+    await page.locator('#toolboxPanel [data-toolbox-key="value"]').fill('5');
+    await page.waitForTimeout(150);
+    const tbLenBefore = await page.evaluate(() => ({
+      enabled: !document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]').disabled,
+      preview: document.getElementById('toolboxPreviewWrap').textContent.replace(/\s+/g, ' '),
+      conds: window.GeoApp.state.conditions.length
+    }));
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(280);
+    const tbLenBar = await page.evaluate(() => {
+      const el = document.querySelector('#toolboxMsg .redefine-confirm');
+      return el ? {
+        confirms: el.querySelectorAll('[data-redefine="confirm"]').length,
+        text: el.textContent.replace(/\s+/g, ' '),
+        conds: window.GeoApp.state.conditions.length,
+        b: window.GeoApp.getPositions().B
+      } : null;
+    });
+    check('工具箱条件设置改写已有点时先要求授权确认',
+      tbLenBefore.enabled && tbLenBefore.conds === 0 && /AB = 5/.test(tbLenBefore.preview) &&
+      !!tbLenBar && tbLenBar.confirms === 1 && /需要确认|点 B/.test(tbLenBar.text) &&
+      tbLenBar.conds === 0 && tbLenBar.b.x === 3 && tbLenBar.b.y === 0,
+      JSON.stringify({ before: tbLenBefore, bar: tbLenBar }));
+    await page.locator('#toolboxMsg [data-redefine="cancel"]').click();
+    await page.waitForTimeout(200);
+    const tbLenCancel = await page.evaluate(() => ({
+      conds: window.GeoApp.state.conditions.length,
+      b: window.GeoApp.getPositions().B
+    }));
+    check('取消工具箱授权后模型不变',
+      tbLenCancel.conds === 0 && tbLenCancel.b.x === 3 && tbLenCancel.b.y === 0,
+      JSON.stringify(tbLenCancel));
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(260);
+    const tbLenHistBefore = await page.evaluate(() => window.GeoApp.history().length);
+    await page.locator('#toolboxMsg [data-redefine="confirm"]').click();
+    await page.waitForTimeout(320);
+    const tbLenAfter = await page.evaluate(() => ({
+      conds: window.GeoApp.state.conditions.map((c) => c.type || c.kind),
+      kinds: window.GeoApp.state.conditions.map((c) => c.kind),
+      b: window.GeoApp.getPositions().B,
+      hist: window.GeoApp.history().length,
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden')
+    }));
+    const tbLenDist = Math.hypot(tbLenAfter.b.x - 0, tbLenAfter.b.y - 0);
+    check('确认授权后长度条件生效且只加一条历史',
+      tbLenAfter.kinds.includes('length') && Math.abs(tbLenDist - 5) < 1e-6 &&
+      tbLenAfter.hist === tbLenHistBefore + 1 && tbLenAfter.hidden,
+      JSON.stringify({ histBefore: tbLenHistBefore, after: tbLenAfter, dist: tbLenDist }));
+
+    // 7) 条件设置-平行：画布点选两条线段，重复线段提示，确认后添加平行条件
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (-3,-1)\n点 B (1,-1)\n点 C (-3,1)\n点 D (1,1)\n线段 AB\n线段 CD', {});
+      api.state.view = { cx: 0, cy: 0, scale: 50 };
+      api.refresh();
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="parallel"]').click();
+    await page.waitForTimeout(120);
+    const tbAB = await tbMathScreen(-1, -1);
+    const tbCD = await tbMathScreen(-1, 1);
+    await page.mouse.click(tbAB.x, tbAB.y);
+    await page.waitForTimeout(120);
+    await page.mouse.click(tbAB.x, tbAB.y);
+    await page.waitForTimeout(120);
+    const tbParaDup = await page.locator('#toolboxPanel').textContent();
+    await page.mouse.click(tbCD.x, tbCD.y);
+    await page.waitForTimeout(150);
+    const tbParaBefore = await page.evaluate(() => {
+      const info = window.GeoApp.toolboxState();
+      return {
+        enabled: !document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]').disabled,
+        preview: document.getElementById('toolboxPreviewWrap').textContent.replace(/\s+/g, ' '),
+        actions: info.built && info.built.actions,
+        conds: window.GeoApp.state.conditions.length
+      };
+    });
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(260);
+    const tbParaAfter = await page.evaluate(() => ({
+      conds: window.GeoApp.state.conditions.map((c) => c.kind),
+      last: ((window.GeoApp.lastActionBatch() || {}).actions || [])
+    }));
+    check('工具箱条件设置-平行：点选两条线、重复提示与条件写入',
+      /两条线不能相同/.test(tbParaDup) && tbParaBefore.enabled && tbParaBefore.conds === 0 &&
+      /AB ∥ CD/.test(tbParaBefore.preview) &&
+      tbParaBefore.actions && tbParaBefore.actions.length === 1 && tbParaBefore.actions[0].type === 'addRelation' &&
+      tbParaAfter.conds.includes('parallel') &&
+      tbParaAfter.last.some((a) => a.type === 'addRelation' && a.kind === 'parallel'),
+      JSON.stringify({ dup: tbParaDup.slice(0, 120), before: tbParaBefore, after: tbParaAfter }));
+
+
+    /* ---------- P1-1/P1-2 垂足数学语义回归（真实浏览器） ---------- */
+    const p1RunHeight = async (text, vertex, side1, side2) => {
+      await page.evaluate((text) => {
+        const api = window.GeoApp;
+        api.newProject();
+        api.executeText(text, {});
+        api.state.view = { cx: 0, cy: 0, scale: 60 };
+        api.refresh();
+      }, text);
+      await page.locator('#toolboxCats [data-toolbox-tool="altitude"]').click();
+      await page.waitForTimeout(90);
+      for (const name of [vertex, side1, side2]) {
+        const p = await tbPointScreen(name);
+        await page.mouse.click(p.x, p.y);
+        await page.waitForTimeout(85);
+      }
+      const before = await page.evaluate(() => ({
+        enabled: !document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]').disabled,
+        actions: window.GeoApp.toolboxState().built && window.GeoApp.toolboxState().built.actions
+      }));
+      await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+      await page.waitForTimeout(240);
+      return page.evaluate((before) => {
+        const api = window.GeoApp;
+        const pos = api.getPositions();
+        const D = api.state.points.get('D');
+        const rightConds = api.state.conditions.filter((c) => c.kind === 'rightAngle');
+        const segAD = api.state.shapes.find((s) => s.type === 'segment' &&
+          ((s.a === 'A' && s.b === 'D') || (s.a === 'D' && s.b === 'A')));
+        const lenAD = segAD && pos.A && pos.D ? Math.hypot(pos.D.x - pos.A.x, pos.D.y - pos.A.y) : null;
+        const v = api.validation();
+        return {
+          before,
+          D: pos.D,
+          dType: D && D.type,
+          dScope: D && D.scope,
+          rightConds: rightConds.map((c) => ({ v: c.v, a: c.a, b: c.b, label: c.label })),
+          lenAD,
+          conds: api.state.conditions.map((c) => c.kind),
+          shapes: api.state.shapes.map((s) => ({ type: s.type, a: s.a, b: s.b })),
+          validation: { status: v.status, errors: v.errors.map((e) => e.code) },
+          panelHidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+          msg: (document.getElementById('toolboxMsg') || {}).textContent || '',
+          hist: api.history().length
+        };
+      }, before);
+    };
+
+    // 高的三种位置：内部 / 端点 / 延长线；每种对比“有显式线段 BC”与“无线段 BC”
+    const p1HeightCases = [
+      { label: '内部', base: '点 A (0,2)\n点 B (-2,0)\n点 C (2,0)', vertex: 'A', side: ['B', 'C'], foot: { x: 0, y: 0 } },
+      { label: '端点-B', base: '点 A (0,2)\n点 B (0,0)\n点 C (2,0)', vertex: 'A', side: ['B', 'C'], foot: { x: 0, y: 0 } },
+      { label: '端点-C', base: '点 A (0,2)\n点 B (0,0)\n点 C (2,0)', vertex: 'A', side: ['C', 'B'], foot: { x: 0, y: 0 } },
+      { label: '延长线', base: '点 A (-2,2)\n点 B (0,0)\n点 C (1,0)', vertex: 'A', side: ['B', 'C'], foot: { x: -2, y: 0 } }
+    ];
+    const p1HeightResults = [];
+    for (const item of p1HeightCases) {
+      const withSeg = await p1RunHeight(item.base + '\n线段 BC', item.vertex, item.side[0], item.side[1]);
+      const noSeg = await p1RunHeight(item.base, item.vertex, item.side[0], item.side[1]);
+      p1HeightResults.push({ label: item.label, foot: item.foot, withSeg, noSeg });
+    }
+    const p1FootClose = (p, target) => !!p && Math.abs(p.x - target.x) < 1e-6 && Math.abs(p.y - target.y) < 1e-6;
+    const p1HeightOk = (r) => {
+      const c = r.withSeg;
+      const n = r.noSeg;
+      return c.before.enabled && n.before.enabled &&
+        p1FootClose(c.D, r.foot) && p1FootClose(n.D, r.foot) &&
+        c.dType === 'foot' && n.dType === 'foot' &&
+        c.dScope === 'line' && n.dScope === 'line' &&
+        c.validation.status !== 'conflict' && n.validation.status !== 'conflict' &&
+        !c.validation.errors.includes('FOOT_OUT_OF_RANGE') && !n.validation.errors.includes('FOOT_OUT_OF_RANGE') &&
+        c.validation.status === n.validation.status &&
+        JSON.stringify(c.validation.errors) === JSON.stringify(n.validation.errors) &&
+        typeof c.lenAD === 'number' && c.lenAD > 1e-6 && typeof n.lenAD === 'number' && n.lenAD > 1e-6 &&
+        c.rightConds.length === 1 && n.rightConds.length === 1 &&
+        c.rightConds[0].v === 'D' && c.rightConds[0].a === 'A' && n.rightConds[0].v === 'D' && n.rightConds[0].a === 'A';
+    };
+    check('P1-1/P1-2 高的垂足在内部/端点/延长线均合法且与是否存在线段对象无关',
+      p1HeightResults.every(p1HeightOk),
+      JSON.stringify(p1HeightResults.map((r) => ({
+        label: r.label, withSeg: r.withSeg && { D: r.withSeg.D, dScope: r.withSeg.dScope, val: r.withSeg.validation, right: r.withSeg.rightConds, len: r.withSeg.lenAD, dType: r.withSeg.dType },
+        noSeg: r.noSeg && { D: r.noSeg.D, dScope: r.noSeg.dScope, val: r.noSeg.validation, right: r.noSeg.rightConds, len: r.noSeg.lenAD, dType: r.noSeg.dType }
+      }))));
+
+    // P1-2：直角三角形高与直角边重合（两个端点顺序都验证）→ D 与 B 重合，条件角臂不能也指向 B
+    const p1RightEndpoint1 = p1HeightResults.find((r) => r.label === '端点-B');
+    const p1RightEndpoint2 = p1HeightResults.find((r) => r.label === '端点-C');
+    check('P1-2 直角三角形高与直角边重合：垂足与两个不同端点重合都不生成退化直角条件',
+      p1RightEndpoint1 && p1RightEndpoint2 &&
+      p1FootClose(p1RightEndpoint1.withSeg.D, { x: 0, y: 0 }) &&
+      p1FootClose(p1RightEndpoint2.withSeg.D, { x: 0, y: 0 }) &&
+      p1RightEndpoint1.withSeg.rightConds[0].b === 'C' &&
+      p1RightEndpoint2.withSeg.rightConds[0].b === 'C' &&
+      !p1RightEndpoint1.withSeg.validation.errors.includes('CONSTRAINT_RIGHT_ANGLE_UNSATISFIED') &&
+      !p1RightEndpoint2.withSeg.validation.errors.includes('CONSTRAINT_RIGHT_ANGLE_UNSATISFIED') &&
+      p1RightEndpoint1.withSeg.validation.status === 'valid' &&
+      p1RightEndpoint2.withSeg.validation.status === 'valid' &&
+      p1RightEndpoint1.withSeg.lenAD > 1e-6 && p1RightEndpoint2.withSeg.lenAD > 1e-6,
+      JSON.stringify({ e1: p1RightEndpoint1 && p1RightEndpoint1.withSeg, e2: p1RightEndpoint2 && p1RightEndpoint2.withSeg }));
+
+    // 垂线工具：普通 / 延长线 / 端点重合（lineB 与 lineA 两种顺序）
+    const p1RunPerp = async (text, fromName, aName, bName) => {
+      await page.evaluate((text) => {
+        const api = window.GeoApp;
+        api.newProject();
+        api.executeText(text, {});
+        api.state.view = { cx: 1, cy: 1, scale: 60 };
+        api.refresh();
+      }, text);
+      await page.locator('#toolboxCats [data-toolbox-tool="perpLine"]').click();
+      await page.waitForTimeout(90);
+      for (const name of [fromName, aName, bName]) {
+        const p = await tbPointScreen(name);
+        await page.mouse.click(p.x, p.y);
+        await page.waitForTimeout(85);
+      }
+      await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+      await page.waitForTimeout(240);
+      return page.evaluate(() => {
+        const api = window.GeoApp;
+        const pos = api.getPositions();
+        const D = api.state.points.get('D');
+        const rightConds = api.state.conditions.filter((c) => c.kind === 'rightAngle');
+        const lineCD = api.state.shapes.find((s) => s.type === 'line' && ((s.a === 'C' && s.b === 'D') || (s.a === 'D' && s.b === 'C')));
+        const lenCD = lineCD && pos.C && pos.D ? Math.hypot(pos.D.x - pos.C.x, pos.D.y - pos.C.y) : null;
+        const v = api.validation();
+        return {
+          D: pos.D,
+          dType: D && D.type,
+          dScope: D && D.scope,
+          rightConds: rightConds.map((c) => ({ v: c.v, a: c.a, b: c.b })),
+          lenCD,
+          validation: { status: v.status, errors: v.errors.map((e) => e.code) },
+          panelHidden: document.getElementById('toolboxPanel').classList.contains('hidden')
+        };
+      });
+    };
+    const p1PerpCases = [
+      { label: '内部', text: '点 A (0,0)\n点 B (2,0)\n点 C (1,2)\n线段 AB', from: 'C', a: 'A', b: 'B', foot: { x: 1, y: 0 }, arm: 'A', len: 2 },
+      { label: '延长线', text: '点 A (0,0)\n点 B (1,0)\n点 C (3,2)\n线段 AB', from: 'C', a: 'A', b: 'B', foot: { x: 3, y: 0 }, arm: 'A', len: 2 },
+      { label: '端点B', text: '点 A (0,0)\n点 B (2,0)\n点 C (2,3)\n线段 AB', from: 'C', a: 'A', b: 'B', foot: { x: 2, y: 0 }, arm: 'A', len: 3 },
+      { label: '端点A', text: '点 A (0,0)\n点 B (2,0)\n点 C (0,3)\n线段 AB', from: 'C', a: 'A', b: 'B', foot: { x: 0, y: 0 }, arm: 'B', len: 3 }
+    ];
+    const p1PerpResults = [];
+    for (const item of p1PerpCases) {
+      const r = await p1RunPerp(item.text, item.from, item.a, item.b);
+      p1PerpResults.push({ label: item.label, foot: item.foot, arm: item.arm, len: item.len, result: r });
+    }
+    check('P1-1/P1-2 垂线：内部/延长线/两个端点重合均合法且不生成零长度线',
+      p1PerpResults.every((item) => {
+        const r = item.result;
+        return p1FootClose(r.D, item.foot) && r.dType === 'foot' && r.dScope === 'line' &&
+          r.validation.status === 'valid' && !r.validation.errors.includes('FOOT_OUT_OF_RANGE') &&
+          !r.validation.errors.includes('CONSTRAINT_RIGHT_ANGLE_UNSATISFIED') &&
+          r.rightConds.length === 1 && r.rightConds[0].v === 'D' && r.rightConds[0].a === 'C' &&
+          r.rightConds[0].b === item.arm &&
+          Math.abs(r.lenCD - item.len) < 1e-6;
+      }),
+      JSON.stringify(p1PerpResults));
+
+    // 起点本身在直线上：拒绝生成退化垂足/零长度线段
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (0,0)\n点 B (1,0)\n点 C (2,0)', {});
+      api.state.view = { cx: 1, cy: 0, scale: 60 };
+      api.refresh();
+    });
+    const p1HistBefore = await page.evaluate(() => window.GeoApp.history().length);
+    await page.locator('#toolboxCats [data-toolbox-tool="altitude"]').click();
+    await page.waitForTimeout(90);
+    for (const name of ['A', 'B', 'C']) {
+      const p = await tbPointScreen(name);
+      await page.mouse.click(p.x, p.y);
+      await page.waitForTimeout(85);
+    }
+    const p1Degenerate = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const btn = document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]');
+      const errEl = document.getElementById('toolboxError');
+      return {
+        enabled: !!btn && !btn.disabled,
+        errorText: errEl ? errEl.textContent.replace(/\s+/g, ' ').trim() : '',
+        previewCategory: errEl ? (errEl.dataset.precheck || '') : '',
+        built: api.toolboxState().built,
+        msg: (document.getElementById('toolboxMsg') || {}).textContent || '',
+        points: [...api.state.points.keys()],
+        shapes: api.state.shapes.map((s) => s.type + ':' + (s.a || '') + (s.b || '')),
+        conds: api.state.conditions.map((c) => c.kind),
+        hist: api.history().length,
+        panelHidden: document.getElementById('toolboxPanel').classList.contains('hidden')
+      };
+    });
+    check('P1-2 起点在直线上时拒绝退化垂足，不产生零长度线段',
+      !p1Degenerate.enabled && p1Degenerate.previewCategory === 'construction-failure' &&
+      /构造失败/.test(p1Degenerate.errorText) && /已在直线|垂足与起点重合/.test(p1Degenerate.errorText) &&
+      p1Degenerate.built && p1Degenerate.built.ok === false &&
+      p1Degenerate.built.precheck && p1Degenerate.built.precheck.category === 'construction-failure' &&
+      p1Degenerate.msg === '' &&
+      JSON.stringify(p1Degenerate.points) === JSON.stringify(['A', 'B', 'C']) &&
+      p1Degenerate.shapes.length === 0 && p1Degenerate.conds.length === 0 &&
+      p1Degenerate.hist === p1HistBefore && !p1Degenerate.panelHidden,
+      JSON.stringify({ histBefore: p1HistBefore, after: p1Degenerate }));
+    await page.locator('#toolboxPanel [data-toolbox-action="cancel"]').click();
+    await page.waitForTimeout(120);
+
+    // 显式线段范围约束仍有效（模型层 scope 语义与旧文档兼容）
+    const p1ScopeCheck = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const mkDoc = (scopeMode, withSegment) => {
+        const objects = [
+          { id: 'p:A', kind: 'point', name: 'A', pointType: 'fixed', refs: {}, params: { x: 0, y: 0 }, color: '#111111' },
+          { id: 'p:B', kind: 'point', name: 'B', pointType: 'fixed', refs: {}, params: { x: 4, y: 0 }, color: '#111111' },
+          { id: 'p:C', kind: 'point', name: 'C', pointType: 'fixed', refs: {}, params: { x: 6, y: 3 }, color: '#111111' },
+          { id: 'p:D', kind: 'point', name: 'D', pointType: 'foot', refs: { from: 'p:C', a: 'p:A', b: 'p:B' },
+            params: scopeMode === 'legacy' ? {} : { scope: scopeMode }, color: '#111111' }
+        ];
+        if (withSegment) objects.push({ id: 's:1', kind: 'shape', shapeType: 'segment', refs: { a: 'p:A', b: 'p:B' }, params: {}, color: '#111111' });
+        return { version: '2.0.0', objects, constraints: [], constructions: [] };
+      };
+      const run = (scopeMode, withSegment) => {
+        const res = api.loadProjectData({ format: 'nl2geometry', version: '2.0.0', document: mkDoc(scopeMode, withSegment) });
+        return { loaded: res.ok, errors: api.validation().errors.map((e) => e.code) };
+      };
+      return {
+        legacySeg: run('legacy', true),
+        lineSeg: run('line', true),
+        segmentNoSeg: run('segment', false),
+        segmentSeg: run('segment', true)
+      };
+    });
+    check('垂足范围语义：显式 segment 仍检查范围，旧文档兼容，scope=line 不受线段对象影响',
+      p1ScopeCheck.legacySeg.loaded && p1ScopeCheck.legacySeg.errors.includes('FOOT_OUT_OF_RANGE') &&
+      p1ScopeCheck.lineSeg.loaded && !p1ScopeCheck.lineSeg.errors.includes('FOOT_OUT_OF_RANGE') &&
+      p1ScopeCheck.segmentNoSeg.loaded && p1ScopeCheck.segmentNoSeg.errors.includes('FOOT_OUT_OF_RANGE') &&
+      p1ScopeCheck.segmentSeg.loaded && p1ScopeCheck.segmentSeg.errors.includes('FOOT_OUT_OF_RANGE'),
+      JSON.stringify(p1ScopeCheck));
+
+    // 垂足 scope 持久化到 GeometryDocument 并随项目保存/载入保留
+    const p1RoundTrip = await p1RunHeight('点 A (-2,2)\n点 B (0,0)\n点 C (1,0)\n线段 BC', 'A', 'B', 'C');
+    const p1Saved = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const doc = api.getDocument();
+      const dObj = doc.objects.find((o) => o.kind === 'point' && o.name === 'D');
+      return { doc, savedScope: dObj && dObj.params && dObj.params.scope, validation: api.validation().status };
+    });
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.evaluate((doc) => window.GeoApp.loadProjectData({ format: 'nl2geometry', version: '2.0.0', document: doc }), p1Saved.doc);
+    await page.waitForTimeout(180);
+    const p1Reload = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const D = api.state.points.get('D');
+      return {
+        points: [...api.state.points.keys()],
+        dScope: D && D.scope,
+        conds: api.state.conditions.map((c) => c.kind),
+        validation: api.validation().status
+      };
+    });
+    check('P1-1 垂足 scope=line 写入 GeometryDocument 且保存/载入后仍有效',
+      p1RoundTrip.validation.status === 'valid' && p1Saved.savedScope === 'line' &&
+      p1Reload.dScope === 'line' && p1Reload.validation === 'valid' && p1Reload.conds.includes('rightAngle'),
+      JSON.stringify({ validation: p1RoundTrip.validation, savedScope: p1Saved.savedScope, reload: p1Reload }));
+
+
+    /* ---------- P2-1 模型变化后工具箱预览失效 / 确认保护 ---------- */
+    const p2SetupAB = async (text) => {
+      await page.evaluate((text) => {
+        const api = window.GeoApp;
+        api.newProject();
+        api.executeText(text, {});
+        api.state.view = { cx: 0, cy: 0, scale: 60 };
+        api.refresh();
+      }, text);
+    };
+
+    // 1) 命令输入入口修改模型
+    await p2SetupAB('点 A (-2,0)\n点 B (2,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="midpoint"]').click();
+    await page.waitForTimeout(90);
+    for (const name of ['A', 'B']) {
+      const p = await tbPointScreen(name);
+      await page.mouse.click(p.x, p.y);
+      await page.waitForTimeout(85);
+    }
+    await page.locator('[data-dock="input"]').click();
+    await page.locator('[data-mode="command"]').click();
+    await page.locator('#cmdInput').fill('点 C (5,5)');
+    await page.locator('#addBtn').click();
+    await page.waitForTimeout(280);
+    const p2CmdState = await page.evaluate(() => ({
+      session: window.GeoApp.toolboxState(),
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+      overlay: document.querySelectorAll('#stage .toolbox-preview-layer').length,
+      points: [...window.GeoApp.state.points.keys()],
+      pos: window.GeoApp.getPositions(),
+      last: ((window.GeoApp.lastActionBatch() || {}).actions || []).map((a) => a.type + ':' + (a.name || ''))
+    }));
+    check('P2-1 命令入口修改模型后工具箱会话失效且不执行旧预览',
+      p2CmdState.session.session === null && p2CmdState.session.built === null &&
+      p2CmdState.hidden && p2CmdState.overlay === 0 &&
+      p2CmdState.points.sort().join('') === 'ABC' &&
+      p2CmdState.pos.C && Math.abs(p2CmdState.pos.C.x - 5) < 1e-9 && Math.abs(p2CmdState.pos.C.y - 5) < 1e-9 &&
+      p2CmdState.last.includes('createPoint:C'),
+      JSON.stringify(p2CmdState));
+
+    // 2) NL 入口修改模型
+    await p2SetupAB('点 A (-2,0)\n点 B (2,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="midpoint"]').click();
+    await page.waitForTimeout(90);
+    for (const name of ['A', 'B']) {
+      const p = await tbPointScreen(name);
+      await page.mouse.click(p.x, p.y);
+      await page.waitForTimeout(85);
+    }
+    await page.locator('#nlInput').fill('作三角形ABC');
+    await page.locator('#nlParseBtn').click();
+    await page.waitForTimeout(220);
+    const p2NlEnabled = await page.locator('#nlApplyBtn').isEnabled();
+    await page.locator('#nlApplyBtn').click();
+    await page.waitForTimeout(280);
+    const p2NlState = await page.evaluate(() => ({
+      session: window.GeoApp.toolboxState(),
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+      overlay: document.querySelectorAll('#stage .toolbox-preview-layer').length,
+      points: [...window.GeoApp.state.points.keys()],
+      shapes: window.GeoApp.state.shapes.map((s) => s.type),
+      last: ((window.GeoApp.lastActionBatch() || {}).actions || []).map((a) => a.type)
+    }));
+    check('P2-1 自然语言入口修改模型后工具箱会话失效且不执行旧预览',
+      p2NlEnabled && p2NlState.session.session === null && p2NlState.hidden && p2NlState.overlay === 0 &&
+      p2NlState.points.includes('C') && p2NlState.shapes.includes('polygon') &&
+      p2NlState.last.includes('createPolygon'),
+      JSON.stringify({ enabled: p2NlEnabled, state: p2NlState }));
+
+    // 3) 直接 executeActions（覆盖 Guide 完成、快速添加、推荐等所有 Action 入口）
+    await p2SetupAB('点 A (-2,0)\n点 B (2,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="midpoint"]').click();
+    await page.waitForTimeout(90);
+    for (const name of ['A', 'B']) {
+      const p = await tbPointScreen(name);
+      await page.mouse.click(p.x, p.y);
+      await page.waitForTimeout(85);
+    }
+    await page.evaluate(() => window.GeoApp.executeActions(
+      [{ type: 'createPoint', name: 'Q', x: 1, y: 2 }], { label: '外部 Action' }
+    ));
+    await page.waitForTimeout(180);
+    const p2ActionState = await page.evaluate(() => ({
+      session: window.GeoApp.toolboxState(),
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+      overlay: document.querySelectorAll('#stage .toolbox-preview-layer').length,
+      points: [...window.GeoApp.state.points.keys()],
+      last: ((window.GeoApp.lastActionBatch() || {}).actions || []).map((a) => a.type + ':' + (a.name || ''))
+    }));
+    check('P2-1 任意 executeActions 修改模型后工具箱会话失效',
+      p2ActionState.session.session === null && p2ActionState.hidden && p2ActionState.overlay === 0 &&
+      p2ActionState.points.includes('Q') && !p2ActionState.points.includes('C') &&
+      p2ActionState.last.includes('createPoint:Q'),
+      JSON.stringify(p2ActionState));
+
+    // 4) 绕过入口直接改模型后，确认必须拒绝执行并提示重新构造
+    await p2SetupAB('点 A (-2,0)\n点 B (2,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="midpoint"]').click();
+    await page.waitForTimeout(90);
+    for (const name of ['A', 'B']) {
+      const p = await tbPointScreen(name);
+      await page.mouse.click(p.x, p.y);
+      await page.waitForTimeout(85);
+    }
+    const p2StaleBefore = await page.evaluate(() => ({
+      enabled: !document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]').disabled,
+      preview: document.getElementById('toolboxPreviewWrap').textContent.replace(/\s+/g, ' '),
+      actions: window.GeoApp.toolboxState().built && window.GeoApp.toolboxState().built.actions
+    }));
+    await page.evaluate(() => {
+      window.GeoApp.state.points.get('A').x = -3;
+      window.GeoApp.refresh();
+    });
+    await page.waitForTimeout(100);
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(180);
+    const p2StaleAfter = await page.evaluate(() => ({
+      session: window.GeoApp.toolboxState(),
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+      overlay: document.querySelectorAll('#stage .toolbox-preview-layer').length,
+      points: [...window.GeoApp.state.points.keys()],
+      toast: document.getElementById('toast').textContent,
+      last: ((window.GeoApp.lastActionBatch() || {}).actions || []).map((a) => a.type + ':' + (a.name || ''))
+    }));
+    check('P2-1 原预览失效时确认拒绝执行、提示重新构造且无新点产生',
+      p2StaleBefore.enabled && /AB 的中点 C/.test(p2StaleBefore.preview) &&
+      p2StaleAfter.session.session === null && p2StaleAfter.hidden && p2StaleAfter.overlay === 0 &&
+      JSON.stringify(p2StaleAfter.points) === JSON.stringify(['A', 'B']) &&
+      !p2StaleAfter.last.includes('createMidpoint:C') && !p2StaleAfter.last.includes('createMidpoint:D') &&
+      /模型已变化|预览已失效|重新构造|重新选择/.test(p2StaleAfter.toast),
+      JSON.stringify({ before: p2StaleBefore, after: p2StaleAfter }));
+
+    // 5) 授权待确认期间模型变化：点击确认条也必须失效而不是按旧 Action 执行
+    await p2SetupAB('点 A (0,0)\n点 B (3,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="length"]').click();
+    await page.waitForTimeout(90);
+    for (const name of ['A', 'B']) {
+      const p = await tbPointScreen(name);
+      await page.mouse.click(p.x, p.y);
+      await page.waitForTimeout(85);
+    }
+    await page.locator('#toolboxPanel [data-toolbox-key="value"]').fill('5');
+    await page.waitForTimeout(100);
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(220);
+    const p2AuthBarShown = await page.locator('#toolboxMsg .redefine-confirm').count();
+    await page.evaluate(() => {
+      window.GeoApp.state.points.get('A').x = 1;
+      window.GeoApp.refresh();
+    });
+    await page.waitForTimeout(100);
+    await page.locator('#toolboxMsg [data-redefine="confirm"]').click();
+    await page.waitForTimeout(240);
+    const p2AuthStale = await page.evaluate(() => ({
+      conds: window.GeoApp.state.conditions.length,
+      b: window.GeoApp.getPositions().B,
+      session: window.GeoApp.toolboxState(),
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+      toast: document.getElementById('toast').textContent
+    }));
+    check('P2-1 授权确认前模型变化时拒绝按旧计划执行',
+      p2AuthBarShown === 1 && p2AuthStale.conds === 0 &&
+      Math.abs(p2AuthStale.b.x - 3) < 1e-9 && Math.abs(p2AuthStale.b.y) < 1e-9 &&
+      p2AuthStale.session.session === null && p2AuthStale.hidden &&
+      /模型已变化|预览已失效|重新构造|重新选择/.test(p2AuthStale.toast),
+      JSON.stringify({ bars: p2AuthBarShown, after: p2AuthStale }));
+
+    /* ---------- P2-2 切换入口 / 取消工具后立即清除画布 overlay ---------- */
+    // 切换到 Guide
+    await p2SetupAB('点 A (-2,0)\n点 B (2,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="segment"]').click();
+    await page.waitForTimeout(90);
+    const p2pA = await tbPointScreen('A');
+    await page.mouse.click(p2pA.x, p2pA.y);
+    await page.waitForTimeout(100);
+    const p2BeforeGuide = await page.evaluate(() => document.querySelectorAll('#stage .toolbox-preview-layer circle').length);
+    await page.locator('[data-tool="guide:midpoint"]').click();
+    await page.waitForTimeout(180);
+    const p2AfterGuide = await page.evaluate(() => ({
+      session: window.GeoApp.toolboxState(),
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+      overlay: document.querySelectorAll('#stage .toolbox-preview-layer').length,
+      overlayCircles: document.querySelectorAll('#stage .toolbox-preview-layer circle').length,
+      guideVisible: !document.getElementById('guideSession').classList.contains('hidden'),
+      cursor: document.getElementById('stage').style.cursor
+    }));
+    check('P2-2 从工具箱切换到 Guide 时立即清除画布高亮且无残留',
+      p2BeforeGuide === 1 && p2AfterGuide.session.session === null && p2AfterGuide.hidden &&
+      p2AfterGuide.overlay === 0 && p2AfterGuide.overlayCircles === 0 && p2AfterGuide.guideVisible,
+      JSON.stringify({ before: p2BeforeGuide, after: p2AfterGuide }));
+
+    // 切换到选择模式
+    await p2SetupAB('点 A (-2,0)\n点 B (2,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="segment"]').click();
+    await page.waitForTimeout(90);
+    const p2sA = await tbPointScreen('A');
+    await page.mouse.click(p2sA.x, p2sA.y);
+    await page.waitForTimeout(100);
+    await page.locator('[data-tool="select"]').click();
+    await page.waitForTimeout(160);
+    const p2AfterSelect = await page.evaluate(() => ({
+      session: window.GeoApp.toolboxState(),
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+      overlay: document.querySelectorAll('#stage .toolbox-preview-layer').length,
+      overlayCircles: document.querySelectorAll('#stage .toolbox-preview-layer circle').length,
+      cursor: document.getElementById('stage').style.cursor,
+      points: window.GeoApp.state.points.size
+    }));
+    check('P2-2 切换到选择模式时立即清除画布高亮',
+      p2AfterSelect.session.session === null && p2AfterSelect.hidden &&
+      p2AfterSelect.overlay === 0 && p2AfterSelect.overlayCircles === 0 &&
+      p2AfterSelect.cursor === 'grab' && p2AfterSelect.points === 2,
+      JSON.stringify(p2AfterSelect));
+
+    // 取消工具
+    await p2SetupAB('点 A (-2,0)\n点 B (2,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="segment"]').click();
+    await page.waitForTimeout(90);
+    const p2cA = await tbPointScreen('A');
+    await page.mouse.click(p2cA.x, p2cA.y);
+    await page.waitForTimeout(100);
+    const p2BeforeCancel = await page.evaluate(() => document.querySelectorAll('#stage .toolbox-preview-layer circle').length);
+    await page.locator('#toolboxPanel [data-toolbox-action="cancel"]').click();
+    await page.waitForTimeout(150);
+    const p2AfterCancel = await page.evaluate(() => ({
+      session: window.GeoApp.toolboxState(),
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+      overlay: document.querySelectorAll('#stage .toolbox-preview-layer').length,
+      overlayCircles: document.querySelectorAll('#stage .toolbox-preview-layer circle').length,
+      cursor: document.getElementById('stage').style.cursor,
+      shapes: window.GeoApp.state.shapes.length
+    }));
+    check('P2-2 取消工具后立即清除画布高亮且模型不变',
+      p2BeforeCancel === 1 && p2AfterCancel.session.session === null && p2AfterCancel.hidden &&
+      p2AfterCancel.overlay === 0 && p2AfterCancel.overlayCircles === 0 &&
+      p2AfterCancel.cursor === 'grab' && p2AfterCancel.shapes === 0,
+      JSON.stringify({ before: p2BeforeCancel, after: p2AfterCancel }));
+
+    /* ---------- P2-3 多边形边与显式线段去重 / 真正重叠歧义保留 ---------- */
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (-2,0)\n点 B (2,0)\n点 C (0,2)\n三角形 ABC\n线段 BC', {});
+      api.state.view = { cx: 0, cy: 0, scale: 60 };
+      api.refresh();
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="parallel"]').click();
+    await page.waitForTimeout(90);
+    const p2BC = await tbMathScreen(1, 1);
+    await page.mouse.click(p2BC.x, p2BC.y);
+    await page.waitForTimeout(140);
+    const p2Dedupe = await page.evaluate(() => ({
+      values: window.GeoApp.toolboxState().session && window.GeoApp.toolboxState().session.values,
+      panel: document.getElementById('toolboxPanel').textContent.replace(/\s+/g, ' '),
+      notice: (document.getElementById('toolboxNotice') || {}).textContent || '',
+      pending: window.GeoApp.toolboxState().built && window.GeoApp.toolboxState().built.error
+    }));
+    check('P2-3 多边形 BC 边与显式 segment BC 去重后可直接选中',
+      p2Dedupe.values && (p2Dedupe.values.line1 === 'BC' || p2Dedupe.values.line1 === 'CB') &&
+      !/多条线重叠/.test(p2Dedupe.notice) && !/多条线重叠/.test(p2Dedupe.panel),
+      JSON.stringify(p2Dedupe));
+    await page.locator('#toolboxPanel [data-toolbox-action="cancel"]').click();
+    await page.waitForTimeout(100);
+
+    // 真正不同但点击位置重叠的线段仍然提示歧义，不自动选择
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (0,0)\n点 B (4,0)\n点 C (1,0)\n点 D (3,0)\n线段 AB\n线段 CD', {});
+      api.state.view = { cx: 1, cy: 0, scale: 60 };
+      api.refresh();
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="parallel"]').click();
+    await page.waitForTimeout(90);
+    const p2Overlap = await tbMathScreen(2, 0);
+    await page.mouse.click(p2Overlap.x, p2Overlap.y);
+    await page.waitForTimeout(140);
+    const p2Ambiguous = await page.evaluate(() => ({
+      values: window.GeoApp.toolboxState().session && window.GeoApp.toolboxState().session.values,
+      notice: (document.getElementById('toolboxNotice') || {}).textContent || '',
+      panel: document.getElementById('toolboxPanel').textContent.replace(/\s+/g, ' ')
+    }));
+    check('P2-3 几何不同的重叠线仍提示歧义且不自动选择',
+      p2Ambiguous.values && p2Ambiguous.values.line1 === '' &&
+      /此处有多条线重叠/.test(p2Ambiguous.notice || p2Ambiguous.panel),
+      JSON.stringify(p2Ambiguous));
+    await page.locator('#toolboxPanel [data-toolbox-action="cancel"]').click();
+    await page.waitForTimeout(100);
+
+    /* ---------- P2-4 退化构造在确认执行前拦截（隔离预演） ---------- */
+    const p24Setup = async (text, view) => {
+      await page.evaluate(({ text, view }) => {
+        const api = window.GeoApp;
+        api.newProject();
+        api.executeText(text, {});
+        api.state.view = view || { cx: 0, cy: 0, scale: 60 };
+        api.refresh();
+      }, { text, view: view || null });
+    };
+    const p24Pick = async (names) => {
+      for (const name of names) {
+        const p = await tbPointScreen(name);
+        await page.mouse.click(p.x, p.y);
+        await page.waitForTimeout(95);
+      }
+    };
+    const p24Panel = () => page.evaluate(() => {
+      const info = window.GeoApp.toolboxState();
+      const btn = document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]');
+      const errEl = document.getElementById('toolboxError');
+      const wrap = document.getElementById('toolboxPreviewWrap');
+      return {
+        enabled: !!btn && !btn.disabled,
+        errorText: errEl ? errEl.textContent.replace(/\s+/g, ' ').trim() : '',
+        errorCategory: errEl ? (errEl.dataset.precheck || '') : '',
+        previewText: wrap ? wrap.textContent.replace(/\s+/g, ' ').trim() : '',
+        prompt: (document.getElementById('toolboxPrompt') || {}).textContent || '',
+        built: info.built,
+        session: info.session,
+        msg: (document.getElementById('toolboxMsg') || {}).textContent || '',
+        panelHidden: document.getElementById('toolboxPanel').classList.contains('hidden')
+      };
+    });
+    const p24Snapshot = () => page.evaluate(() => {
+      const api = window.GeoApp;
+      const v = api.validation();
+      return {
+        snapshot: api.snapshot(),
+        history: api.history().length,
+        validation: { status: v.status, updatedAt: v.updatedAt, codes: (v.errors || []).map((e) => e.code) },
+        lastBatch: api.lastActionBatch(),
+        selection: api.state.selection ? JSON.parse(JSON.stringify(api.state.selection)) : null,
+        points: [...api.state.points.keys()],
+        shapes: api.state.shapes.map((s) => s.type + ':' + (s.a || '') + (s.b || '') + (s.pts ? s.pts.join('') : '')),
+        conds: api.state.conditions.map((c) => c.kind),
+        authBars: document.querySelectorAll('.redefine-confirm, .param-confirm').length
+      };
+    });
+    const p24Cancel = async () => {
+      await page.locator('#toolboxPanel [data-toolbox-action="cancel"]').click();
+      await page.waitForTimeout(90);
+    };
+
+    // 1) 共线三点构造三角形：Validator 判定多边形退化，确认前拦截，且模型/历史/授权/验证状态不变
+    await p24Setup('点 A (-2,0)\n点 B (0,0)\n点 C (2,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="triangle"]').click();
+    await page.waitForTimeout(100);
+    await p24Pick(['A', 'B']);
+    const p24TriBefore = await p24Snapshot();
+    await p24Pick(['C']);
+    const p24TriPanel = await p24Panel();
+    const p24TriAfter = await p24Snapshot();
+    check('P2-4 共线三点构造三角形在确认前被拦截并禁用确认',
+      !p24TriPanel.enabled && p24TriPanel.errorCategory === 'geometry-conflict' &&
+      /几何冲突或退化/.test(p24TriPanel.errorText) && /面积为 0|退化/.test(p24TriPanel.errorText) &&
+      /几何冲突或退化/.test(p24TriPanel.prompt) &&
+      p24TriPanel.built && p24TriPanel.built.ok === false && p24TriPanel.built.precheck &&
+      p24TriPanel.built.precheck.status === 'blocked' &&
+      p24TriPanel.built.precheck.category === 'geometry-conflict' &&
+      p24TriPanel.built.precheck.issues.some((i) => i.code === 'POLYGON_DEGENERATE' && i.status === 'conflict') &&
+      p24TriPanel.session && p24TriPanel.session.toolId === 'triangle' &&
+      !p24TriPanel.panelHidden,
+      JSON.stringify(p24TriPanel));
+    check('P2-4 预演失败后真实模型、历史、授权状态、验证状态与上次执行记录完全不变',
+      JSON.stringify(p24TriAfter) === JSON.stringify(p24TriBefore) &&
+      p24TriAfter.authBars === 0 &&
+      JSON.stringify(p24TriAfter.points) === JSON.stringify(['A', 'B', 'C']) &&
+      p24TriAfter.shapes.length === 0 && p24TriAfter.conds.length === 0 &&
+      p24TriAfter.selection === p24TriBefore.selection,
+      JSON.stringify({ before: p24TriBefore, after: p24TriAfter }));
+    await p24Cancel();
+
+    // 2) 三点共线作高：构造阶段即失败（垂足与起点重合），不进入确认
+    await p24Setup('点 A (0,0)\n点 B (2,0)\n点 C (4,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="altitude"]').click();
+    await page.waitForTimeout(100);
+    await p24Pick(['A', 'B']);
+    const p24AltBefore = await p24Snapshot();
+    await p24Pick(['C']);
+    const p24AltPanel = await p24Panel();
+    const p24AltAfter = await p24Snapshot();
+    check('P2-4 三点共线作高在确认前被拦截并提示构造成因',
+      !p24AltPanel.enabled && p24AltPanel.errorCategory === 'construction-failure' &&
+      /构造失败/.test(p24AltPanel.errorText) && /已在直线|垂足与起点重合/.test(p24AltPanel.errorText) &&
+      p24AltPanel.built && p24AltPanel.built.ok === false && p24AltPanel.built.precheck &&
+      p24AltPanel.built.precheck.category === 'construction-failure' &&
+      p24AltPanel.built.precheck.issues.some((i) => /已在直线|垂足与起点重合/.test(i.message)) &&
+      JSON.stringify(p24AltAfter) === JSON.stringify(p24AltBefore) &&
+      p24AltAfter.points.join('') === 'ABC' && p24AltAfter.shapes.length === 0 && p24AltAfter.conds.length === 0,
+      JSON.stringify({ panel: p24AltPanel, before: p24AltBefore, after: p24AltAfter }));
+    await p24Cancel();
+
+    // 3) 重合点构造线段：中线中点为底边中点，恰好与顶点 A 重合 → 产生零长度线段
+    await p24Setup('点 A (0,0)\n点 B (-2,0)\n点 C (2,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="median"]').click();
+    await page.waitForTimeout(100);
+    await p24Pick(['A', 'B']);
+    const p24CoinBefore = await p24Snapshot();
+    await p24Pick(['C']);
+    const p24CoinPanel = await p24Panel();
+    const p24CoinAfter = await p24Snapshot();
+    check('P2-4 重合点构造线段（中点 D 与顶点 A 重合）在确认前被拦截',
+      !p24CoinPanel.enabled && p24CoinPanel.errorCategory === 'geometry-conflict' &&
+      /几何冲突或退化/.test(p24CoinPanel.errorText) && /重合|退化/.test(p24CoinPanel.errorText) &&
+      p24CoinPanel.built && p24CoinPanel.built.ok === false && p24CoinPanel.built.precheck &&
+      p24CoinPanel.built.precheck.category === 'geometry-conflict' &&
+      p24CoinPanel.built.precheck.issues.some((i) => i.code === 'SEGMENT_DEGENERATE' && i.status === 'conflict') &&
+      p24CoinPanel.built.actions.some((a) => a.type === 'createSegment' && a.a === 'A' && a.b === 'D') &&
+      JSON.stringify(p24CoinAfter) === JSON.stringify(p24CoinBefore) &&
+      !p24CoinAfter.points.includes('D') && p24CoinAfter.shapes.length === 0,
+      JSON.stringify({ panel: p24CoinPanel, before: p24CoinBefore, after: p24CoinAfter }));
+    await p24Cancel();
+
+    // 3b) 无效几何条件：给不平行两条线段设置平行条件 → 新增约束冲突，确认前拦截
+    await p24Setup('点 A (-2,0)\n点 B (2,0)\n点 C (-3,1)\n点 D (-1,2)\n线段 AB\n线段 CD',
+      { cx: 0, cy: 1, scale: 60 });
+    await page.locator('#toolboxCats [data-toolbox-tool="parallel"]').click();
+    await page.waitForTimeout(100);
+    const p24ParaP1 = await tbMathScreen(-1, 0);
+    await page.mouse.click(p24ParaP1.x, p24ParaP1.y);
+    await page.waitForTimeout(95);
+    const p24ParaBefore = await p24Snapshot();
+    const p24ParaP2 = await tbMathScreen(-2, 1.5);
+    await page.mouse.click(p24ParaP2.x, p24ParaP2.y);
+    await page.waitForTimeout(120);
+    const p24ParaPanel = await p24Panel();
+    const p24ParaAfter = await p24Snapshot();
+    check('P2-4 不满足几何关系的条件设置在确认前被拦截',
+      !p24ParaPanel.enabled && p24ParaPanel.errorCategory === 'geometry-conflict' &&
+      /几何冲突或退化/.test(p24ParaPanel.errorText) && /不满足平行关系/.test(p24ParaPanel.errorText) &&
+      p24ParaPanel.built && p24ParaPanel.built.ok === false && p24ParaPanel.built.precheck &&
+      p24ParaPanel.built.precheck.category === 'geometry-conflict' &&
+      p24ParaPanel.built.precheck.issues.some((i) => i.code === 'CONSTRAINT_PARALLEL_UNSATISFIED' && i.status === 'conflict') &&
+      JSON.stringify(p24ParaAfter) === JSON.stringify(p24ParaBefore) &&
+      p24ParaAfter.conds.length === 0,
+      JSON.stringify({ panel: p24ParaPanel, before: p24ParaBefore, after: p24ParaAfter }));
+    await p24Cancel();
+
+    // 4) 正常非退化三角形：预演通过，确认执行结果与预演一致
+    await p24Setup('点 A (0,2)\n点 B (-2,0)\n点 C (2,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="triangle"]').click();
+    await page.waitForTimeout(100);
+    await p24Pick(['A', 'B', 'C']);
+    const p24NormalTri = await p24Panel();
+    const p24NormalTriHistBefore = await page.evaluate(() => window.GeoApp.history().length);
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(260);
+    const p24NormalTriAfter = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const v = api.validation();
+      return {
+        hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+        last: ((api.lastActionBatch() || {}).actions || []),
+        polygons: api.state.shapes.filter((s) => s.type === 'polygon').map((s) => (s.pts || []).join('')),
+        status: v.status,
+        errorCodes: v.errors.map((e) => e.code),
+        hist: api.history().length
+      };
+    });
+    check('P2-4 正常非退化三角形通过预演，确认后结果与预演一致',
+      p24NormalTri.enabled && p24NormalTri.built && p24NormalTri.built.ok === true &&
+      p24NormalTri.built.precheck && p24NormalTri.built.precheck.status === 'passed' &&
+      p24NormalTri.built.precheck.category === null &&
+      p24NormalTri.built.precheck.changed === true &&
+      p24NormalTri.built.precheck.resultStatus === 'valid' &&
+      p24NormalTri.built.actions.length === 1 && p24NormalTri.built.actions[0].type === 'createPolygon' &&
+      p24NormalTriAfter.hidden && p24NormalTriAfter.polygons.includes('ABC') &&
+      JSON.stringify(p24NormalTriAfter.last) === JSON.stringify(p24NormalTri.built.actions) &&
+      p24NormalTriAfter.status === p24NormalTri.built.precheck.resultStatus &&
+      p24NormalTriAfter.errorCodes.length === 0 && p24NormalTriAfter.hist === p24NormalTriHistBefore + 1,
+      JSON.stringify({ before: p24NormalTri, after: p24NormalTriAfter }));
+
+    // 5) 正常作高：垂足与高线段均通过预演，确认后与预演一致
+    await p24Setup('点 A (0,2)\n点 B (-2,0)\n点 C (2,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="altitude"]').click();
+    await page.waitForTimeout(100);
+    await p24Pick(['A', 'B', 'C']);
+    const p24NormalAlt = await p24Panel();
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(260);
+    const p24NormalAltAfter = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const v = api.validation();
+      const pos = api.getPositions();
+      const D = api.state.points.get('D');
+      return {
+        hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+        last: ((api.lastActionBatch() || {}).actions || []),
+        D: D ? { type: D.type, x: pos.D && pos.D.x, y: pos.D && pos.D.y, scope: D.scope } : null,
+        segAD: api.state.shapes.some((s) => s.type === 'segment' &&
+          ((s.a === 'A' && s.b === 'D') || (s.a === 'D' && s.b === 'A'))),
+        right: api.state.conditions.filter((c) => c.kind === 'rightAngle').map((c) => ({ v: c.v, a: c.a, b: c.b })),
+        status: v.status,
+        errorCodes: v.errors.map((e) => e.code)
+      };
+    });
+    check('P2-4 正常作高通过预演，确认后垂足、高线段与预演一致',
+      p24NormalAlt.enabled && p24NormalAlt.built && p24NormalAlt.built.ok === true &&
+      p24NormalAlt.built.precheck && p24NormalAlt.built.precheck.status === 'passed' &&
+      p24NormalAlt.built.precheck.changed === true &&
+      p24NormalAlt.built.precheck.resultStatus === 'valid' &&
+      p24NormalAlt.built.actions.map((a) => a.type).join(',') === 'createFoot,createSegment' &&
+      p24NormalAltAfter.hidden &&
+      JSON.stringify(p24NormalAltAfter.last) === JSON.stringify(p24NormalAlt.built.actions) &&
+      p24NormalAltAfter.status === p24NormalAlt.built.precheck.resultStatus &&
+      p24NormalAltAfter.errorCodes.length === 0 && p24NormalAltAfter.D &&
+      p24NormalAltAfter.D.type === 'foot' && p24NormalAltAfter.D.scope === 'line' &&
+      Math.abs(p24NormalAltAfter.D.x) < 1e-9 && Math.abs(p24NormalAltAfter.D.y) < 1e-9 &&
+      p24NormalAltAfter.segAD && p24NormalAltAfter.right.length === 1 &&
+      p24NormalAltAfter.right[0].v === 'D' && p24NormalAltAfter.right[0].a === 'A' &&
+      p24NormalAltAfter.right[0].b === 'B',
+      JSON.stringify({ before: p24NormalAlt, after: p24NormalAltAfter }));
+
+    // 6) 正常中点
+    await p24Setup('点 A (-2,0)\n点 B (2,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="midpoint"]').click();
+    await page.waitForTimeout(100);
+    await p24Pick(['A', 'B']);
+    const p24Mid = await p24Panel();
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(260);
+    const p24MidAfter = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const v = api.validation();
+      const pos = api.getPositions();
+      const C = api.state.points.get('C');
+      return {
+        hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+        last: ((api.lastActionBatch() || {}).actions || []),
+        C: C ? { type: C.type, x: pos.C && pos.C.x, y: pos.C && pos.C.y } : null,
+        status: v.status,
+        errorCodes: v.errors.map((e) => e.code)
+      };
+    });
+    check('P2-4 正常中点通过预演，确认后结果与预演一致',
+      p24Mid.enabled && p24Mid.built && p24Mid.built.ok === true &&
+      p24Mid.built.precheck && p24Mid.built.precheck.status === 'passed' &&
+      p24Mid.built.precheck.changed === true && p24Mid.built.precheck.resultStatus === 'valid' &&
+      p24Mid.built.actions.length === 1 && p24Mid.built.actions[0].type === 'createMidpoint' &&
+      p24MidAfter.hidden && JSON.stringify(p24MidAfter.last) === JSON.stringify(p24Mid.built.actions) &&
+      p24MidAfter.status === p24Mid.built.precheck.resultStatus &&
+      p24MidAfter.errorCodes.length === 0 && p24MidAfter.C && p24MidAfter.C.type === 'mid' &&
+      Math.abs(p24MidAfter.C.x) < 1e-9 && Math.abs(p24MidAfter.C.y) < 1e-9,
+      JSON.stringify({ before: p24Mid, after: p24MidAfter }));
+
+    // 7) 正常中线
+    await p24Setup('点 A (-2,0)\n点 B (2,0)\n点 C (0,2)');
+    await page.locator('#toolboxCats [data-toolbox-tool="median"]').click();
+    await page.waitForTimeout(100);
+    await p24Pick(['C', 'A', 'B']);
+    const p24Median = await p24Panel();
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(260);
+    const p24MedianAfter = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const v = api.validation();
+      const pos = api.getPositions();
+      const D = api.state.points.get('D');
+      return {
+        hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+        last: ((api.lastActionBatch() || {}).actions || []),
+        D: D ? { type: D.type, x: pos.D && pos.D.x, y: pos.D && pos.D.y } : null,
+        segCD: api.state.shapes.some((s) => s.type === 'segment' &&
+          ((s.a === 'C' && s.b === 'D') || (s.a === 'D' && s.b === 'C'))),
+        status: v.status,
+        errorCodes: v.errors.map((e) => e.code)
+      };
+    });
+    check('P2-4 正常中线通过预演，确认后生成中点与中线且与预演一致',
+      p24Median.enabled && p24Median.built && p24Median.built.ok === true &&
+      p24Median.built.precheck && p24Median.built.precheck.status === 'passed' &&
+      p24Median.built.precheck.changed === true && p24Median.built.precheck.resultStatus === 'valid' &&
+      p24Median.built.actions.map((a) => a.type).join(',') === 'createMidpoint,createSegment' &&
+      p24MedianAfter.hidden && JSON.stringify(p24MedianAfter.last) === JSON.stringify(p24Median.built.actions) &&
+      p24MedianAfter.status === p24Median.built.precheck.resultStatus &&
+      p24MedianAfter.errorCodes.length === 0 && p24MedianAfter.D && p24MedianAfter.D.type === 'mid' &&
+      Math.abs(p24MedianAfter.D.x) < 1e-9 && Math.abs(p24MedianAfter.D.y) < 1e-9 &&
+      p24MedianAfter.segCD,
+      JSON.stringify({ before: p24Median, after: p24MedianAfter }));
+
+    // 8) 正常角平分线
+    await p24Setup('点 A (-3,-1)\n点 B (3,-1)\n点 C (0,2)');
+    await page.locator('#toolboxCats [data-toolbox-tool="bisector"]').click();
+    await page.waitForTimeout(100);
+    await p24Pick(['A', 'B', 'C']);
+    const p24Bis = await p24Panel();
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(260);
+    const p24BisAfter = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const v = api.validation();
+      const D = api.state.points.get('D');
+      return {
+        hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+        last: ((api.lastActionBatch() || {}).actions || []),
+        dType: D && D.type,
+        rays: api.state.shapes.filter((s) => s.type === 'ray').map((s) => s.a + s.b),
+        status: v.status,
+        errorCodes: v.errors.map((e) => e.code)
+      };
+    });
+    check('P2-4 正常角平分线通过预演，确认后结果与预演一致',
+      p24Bis.enabled && p24Bis.built && p24Bis.built.ok === true &&
+      p24Bis.built.precheck && p24Bis.built.precheck.ok === true &&
+      /passed|warning/.test(p24Bis.built.precheck.status) &&
+      p24Bis.built.precheck.changed === true &&
+      p24Bis.built.actions.map((a) => a.type).join(',') === 'createBisectorPoint,createRay' &&
+      p24BisAfter.hidden && JSON.stringify(p24BisAfter.last) === JSON.stringify(p24Bis.built.actions) &&
+      p24BisAfter.status === p24Bis.built.precheck.resultStatus &&
+      p24BisAfter.errorCodes.length === 0 && p24BisAfter.dType === 'bisectorPt' &&
+      p24BisAfter.rays.includes('AD'),
+      JSON.stringify({ before: p24Bis, after: p24BisAfter }));
+
+    // 9) 无法安全预演时明确提示暂不支持预检查，不得假装通过
+    await p24Setup('点 A (-2,0)\n点 B (2,0)');
+    await page.locator('#toolboxCats [data-toolbox-tool="midpoint"]').click();
+    await page.waitForTimeout(100);
+    await page.evaluate(() => {
+      window.__p24SavedValidator = window.GeoValidator;
+      window.GeoValidator = null;
+    });
+    try {
+      await p24Pick(['A', 'B']);
+      const p24Unsupported = await p24Panel();
+      check('P2-4 无法安全预演时明确提示暂不支持预检查且禁用确认',
+        !p24Unsupported.enabled && p24Unsupported.errorCategory === 'unsupported' &&
+        /暂不支持预检查/.test(p24Unsupported.errorText) &&
+        p24Unsupported.built && p24Unsupported.built.ok === false && p24Unsupported.built.precheck &&
+        p24Unsupported.built.precheck.status === 'blocked' &&
+        p24Unsupported.built.precheck.category === 'unsupported' &&
+        !p24Unsupported.panelHidden,
+        JSON.stringify(p24Unsupported));
+    } finally {
+      await page.evaluate(() => {
+        if (window.__p24SavedValidator) window.GeoValidator = window.__p24SavedValidator;
+        delete window.__p24SavedValidator;
+      });
+    }
+    const p24Restored = await page.evaluate(() => {
+      const v = window.GeoApp.validateGeometry();
+      return { hasValidator: !!window.GeoValidator, status: v && v.status };
+    });
+    check('P2-4 恢复验证器后应用校验与工具箱清理正常',
+      p24Restored.hasValidator && !!p24Restored.status,
+      JSON.stringify(p24Restored));
+    await p24Cancel();
+
+    /* ---------- P1-1 授权确认与当前预览一致（授权绑定校验） ---------- */
+    // 快照：模型、历史、上次执行批次、验证状态——用于验证旧授权回调触发后零副作用
+    const p11Snap = () => page.evaluate(() => {
+      const api = window.GeoApp;
+      return {
+        points: [...api.state.points.entries()].map(([n, p]) => ({ n, x: p.x, y: p.y, t: p.type })),
+        shapes: api.state.shapes.map((s) => s.type + ':' + s.a + s.b),
+        conds: api.state.conditions.map((c) => c.kind || c.type),
+        hist: api.history().length,
+        lastBatch: JSON.stringify(api.lastActionBatch() || {}),
+        validation: (api.validateGeometry() || {}).status
+      };
+    });
+    // 触发已保存的旧授权按钮：授权条 DOM 已被移除时，重新挂载并点击，
+    // 走 document 委托 → settleRedefine → 旧 retry 闭包的完整真实路径
+    const p11SaveOldBtn = () => page.evaluate(() => {
+      window.__p11OldBtn = document.querySelector('#toolboxMsg [data-redefine="confirm"]');
+      return !!window.__p11OldBtn;
+    });
+    const p11TriggerOld = () => page.evaluate(() => {
+      if (!window.__p11OldBtn) return 'no-btn';
+      document.body.appendChild(window.__p11OldBtn);
+      window.__p11OldBtn.click();
+      window.__p11OldBtn.remove();
+      return 'clicked';
+    });
+    const p11SetupLength = async (value) => {
+      await page.evaluate(() => {
+        const api = window.GeoApp;
+        api.newProject();
+        api.executeText('点 A (0,0)\n点 B (3,0)', {});
+        api.state.view = { cx: 0, cy: 0, scale: 50 };
+        api.refresh();
+      });
+      await page.locator('#toolboxCats [data-toolbox-tool="length"]').click();
+      await page.waitForTimeout(120);
+      for (const name of ['A', 'B']) {
+        const p = await tbPointScreen(name);
+        await page.mouse.click(p.x, p.y);
+        await page.waitForTimeout(110);
+      }
+      await page.locator('#toolboxPanel [data-toolbox-key="value"]').fill(value);
+      await page.waitForTimeout(150);
+      await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+      await page.waitForTimeout(280);
+      return p11SaveOldBtn();
+    };
+
+    // 基线：长度 5 首次确认生成授权条
+    const p11BaseHasBar = await p11SetupLength('5');
+    check('P1-1 前置：长度 5 首次确认生成授权条', p11BaseHasBar, String(p11BaseHasBar));
+    const p11ABase = await p11Snap();
+
+    /* A. 参数变化 5→7：旧授权立即失效，新预览生成新授权流程 */
+    await page.locator('#toolboxPanel [data-toolbox-key="value"]').fill('7');
+    await page.waitForTimeout(180);
+    const p11ABars = await page.evaluate(() => document.querySelectorAll('#toolboxMsg .redefine-confirm').length);
+    check('P1-1 A 参数变化后旧授权条立即从 DOM 移除', p11ABars === 0, String(p11ABars));
+    await p11TriggerOld();
+    await page.waitForTimeout(220);
+    const p11A1 = await p11Snap();
+    const p11A1Toast = await page.evaluate(() => document.getElementById('toast').textContent);
+    check('P1-1 A 旧授权回调触发被绑定校验拒绝且零副作用',
+      p11A1Toast.includes('该授权已失效') && JSON.stringify(p11A1) === JSON.stringify(p11ABase),
+      JSON.stringify({ toast: p11A1Toast, snap: p11A1, base: p11ABase }));
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(300);
+    const p11ANew = await page.evaluate(() => {
+      const el = document.querySelector('#toolboxMsg .redefine-confirm');
+      return {
+        id: el ? el.dataset.redefineId : null,
+        text: el ? el.textContent : '',
+        oldId: window.__p11OldBtn ? window.__p11OldBtn.dataset.redefineId : null,
+        builtOk: !!(window.GeoApp.toolboxState() && window.GeoApp.toolboxState().built &&
+          window.GeoApp.toolboxState().built.ok)
+      };
+    });
+    check('P1-1 A 新预览生成绑定新参数的新授权条（新 id、含 7、预演通过）',
+      !!p11ANew.id && p11ANew.id !== p11ANew.oldId && /7/.test(p11ANew.text) && p11ANew.builtOk,
+      JSON.stringify(p11ANew));
+    // 授权等待期间旧回调再触发：不得影响新授权条
+    await p11TriggerOld();
+    await page.waitForTimeout(220);
+    const p11AMid = await page.evaluate(() => {
+      const el = document.querySelector('#toolboxMsg .redefine-confirm');
+      return {
+        bars: document.querySelectorAll('#toolboxMsg .redefine-confirm').length,
+        barId: el ? el.dataset.redefineId : null,
+        conds: window.GeoApp.state.conditions.length,
+        b: window.GeoApp.getPositions().B
+      };
+    });
+    check('P1-1 A 旧回调在新授权条出现后触发不影响新授权条且不执行',
+      p11AMid.bars === 1 && p11AMid.barId === p11ANew.id && p11AMid.conds === 0 &&
+      p11AMid.b && Math.abs(p11AMid.b.x - 3) < 1e-6,
+      JSON.stringify(p11AMid));
+    await page.locator('#toolboxMsg [data-redefine="confirm"]').click();
+    await page.waitForTimeout(320);
+    const p11AEnd = await page.evaluate(() => ({
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+      conds: window.GeoApp.state.conditions.map((c) => ({ kind: c.kind || c.type, value: c.value })),
+      b: window.GeoApp.getPositions().B,
+      hist: window.GeoApp.history().length,
+      toast: document.getElementById('toast').textContent
+    }));
+    check('P1-1 A 新授权条确认后执行新预览（AB=7，历史 +1）',
+      p11AEnd.hidden && p11AEnd.conds.some((c) => c.kind === 'length' && Math.abs(c.value - 7) < 1e-9) &&
+      p11AEnd.b && Math.abs(p11AEnd.b.x - 7) < 1e-6 && p11AEnd.hist === p11ABase.hist + 1,
+      JSON.stringify(p11AEnd));
+
+    /* B. 参数非法 5→-1：预览报错、确认禁用、旧回调拒绝、会话存活 */
+    const p11BHasBar = await p11SetupLength('5');
+    check('P1-1 B 前置：值 5 生成授权条', p11BHasBar, String(p11BHasBar));
+    await page.locator('#toolboxPanel [data-toolbox-key="value"]').fill('-1');
+    await page.waitForTimeout(200);
+    const p11B = await page.evaluate(() => ({
+      bars: document.querySelectorAll('#toolboxMsg .redefine-confirm').length,
+      preview: document.getElementById('toolboxPreviewWrap').textContent,
+      enabled: !document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]').disabled,
+      session: !!(window.GeoApp.toolboxState() && window.GeoApp.toolboxState().session)
+    }));
+    const p11BSnap = await p11Snap();
+    await p11TriggerOld();
+    await page.waitForTimeout(220);
+    const p11BAfter = await p11Snap();
+    check('P1-1 B 参数非法时旧授权失效、预览报错、确认禁用、旧回调拒绝且会话存活',
+      p11B.bars === 0 && !p11B.enabled && p11B.session &&
+      /长度必须是大于 0 的数值/.test(p11B.preview) &&
+      JSON.stringify(p11BAfter) === JSON.stringify(p11BSnap),
+      JSON.stringify({ ui: p11B, snap: p11BAfter, base: p11BSnap }));
+
+    /* C1. 参数改回原值（5→7→5）：旧授权因版本号单调递增仍失效 */
+    await page.locator('#toolboxPanel [data-toolbox-key="value"]').fill('5');
+    await page.waitForTimeout(150);
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(280);
+    check('P1-1 C1 前置：改回 5 后重新生成授权条', await p11SaveOldBtn());
+    await page.locator('#toolboxPanel [data-toolbox-key="value"]').fill('7');
+    await page.waitForTimeout(150);
+    await page.locator('#toolboxPanel [data-toolbox-key="value"]').fill('5');
+    await page.waitForTimeout(150);
+    const p11C1Snap = await p11Snap();
+    await p11TriggerOld();
+    await page.waitForTimeout(220);
+    const p11C1After = await p11Snap();
+    const p11C1Toast = await page.evaluate(() => document.getElementById('toast').textContent);
+    check('P1-1 C1 参数改回原值后旧授权仍失效（不复活）',
+      p11C1Toast.includes('该授权已失效') && JSON.stringify(p11C1After) === JSON.stringify(p11C1Snap),
+      JSON.stringify({ toast: p11C1Toast, snap: p11C1After, base: p11C1Snap }));
+
+    /* C2. 重选对象（清除端点 B 重新选择）：旧授权失效 */
+    await page.locator('#toolboxPanel [data-toolbox-clear="b"]').click();
+    await page.waitForTimeout(200);
+    const p11C2Snap = await p11Snap();
+    await p11TriggerOld();
+    await page.waitForTimeout(220);
+    const p11C2After = await p11Snap();
+    check('P1-1 C2 重选对象（清除端点）后旧授权回调不执行',
+      JSON.stringify(p11C2After) === JSON.stringify(p11C2Snap),
+      JSON.stringify({ snap: p11C2After, base: p11C2Snap }));
+    // 重新选择 B 并生成新授权条，供 C3/C4 使用
+    const p11C2B = await tbPointScreen('B');
+    await page.mouse.click(p11C2B.x, p11C2B.y);
+    await page.waitForTimeout(150);
+    await page.locator('#toolboxPanel [data-toolbox-key="value"]').fill('5');
+    await page.waitForTimeout(150);
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(280);
+    check('P1-1 C2 前置：重选 B 后生成新授权条', await p11SaveOldBtn());
+
+    /* C3. 切换工具：purge 后旧授权记录被清理，回调无法执行 */
+    await page.locator('#toolboxCats [data-toolbox-tool="point"]').click();
+    await page.waitForTimeout(200);
+    const p11C3Snap = await p11Snap();
+    await p11TriggerOld();
+    await page.waitForTimeout(220);
+    const p11C3After = await p11Snap();
+    const p11C3Ui = await page.evaluate(() => ({
+      session: !!(window.GeoApp.toolboxState() && window.GeoApp.toolboxState().session),
+      conds: window.GeoApp.state.conditions.length
+    }));
+    check('P1-1 C3 切换工具后旧授权回调无法执行且新会话正常',
+      JSON.stringify(p11C3After) === JSON.stringify(p11C3Snap) && p11C3Ui.session && p11C3Ui.conds === 0,
+      JSON.stringify({ snap: p11C3After, base: p11C3Snap, ui: p11C3Ui }));
+
+    /* C4. 取消会话：purge 后旧授权回调无法执行 */
+    check('P1-1 C4 前置：长度 5 重新生成授权条', await p11SetupLength('5'));
+    await page.locator('#toolboxPanel [data-toolbox-action="cancel"]').click();
+    await page.waitForTimeout(220);
+    const p11C4Snap = await p11Snap();
+    await p11TriggerOld();
+    await page.waitForTimeout(220);
+    const p11C4After = await p11Snap();
+    const p11C4Ui = await page.evaluate(() => ({
+      session: !!(window.GeoApp.toolboxState() && window.GeoApp.toolboxState().session),
+      toast: document.getElementById('toast').textContent
+    }));
+    check('P1-1 C4 取消会话后旧授权回调无法执行',
+      JSON.stringify(p11C4After) === JSON.stringify(p11C4Snap) && !p11C4Ui.session,
+      JSON.stringify({ snap: p11C4After, base: p11C4Snap, ui: p11C4Ui }));
+
+    /* C5. 外部改模型：旧授权回调因模型令牌变化被拒绝并关闭会话 */
+    check('P1-1 C5 前置：长度 5 生成授权条', await p11SetupLength('5'));
+    await page.evaluate(() => window.GeoApp.executeText('点 E (9,9)', {}));
+    await page.waitForTimeout(220);
+    const p11C5Snap = await p11Snap();
+    await p11TriggerOld();
+    await page.waitForTimeout(240);
+    const p11C5After = await p11Snap();
+    const p11C5Ui = await page.evaluate(() => ({
+      toast: document.getElementById('toast').textContent,
+      session: !!(window.GeoApp.toolboxState() && window.GeoApp.toolboxState().session),
+      conds: window.GeoApp.state.conditions.length
+    }));
+    check('P1-1 C5 外部改模型后旧授权回调被拒绝（模型令牌校验）',
+      p11C5Ui.toast.includes('模型已变化') && !p11C5Ui.session && p11C5Ui.conds === 0 &&
+      JSON.stringify(p11C5After) === JSON.stringify(p11C5Snap),
+      JSON.stringify({ toast: p11C5Ui.toast, snap: p11C5After, base: p11C5Snap }));
+
+    /* C6. 授权等待期间预览再次更新：旧授权随之失效 */
+    check('P1-1 C6 前置：长度 5 生成授权条', await p11SetupLength('5'));
+    await page.locator('#toolboxPanel [data-toolbox-key="value"]').fill('6');
+    await page.waitForTimeout(180);
+    const p11C6Bars = await page.evaluate(() => document.querySelectorAll('#toolboxMsg .redefine-confirm').length);
+    const p11C6Snap = await p11Snap();
+    await p11TriggerOld();
+    await page.waitForTimeout(220);
+    const p11C6After = await p11Snap();
+    check('P1-1 C6 授权等待期间预览更新后旧授权回调不执行',
+      p11C6Bars === 0 && JSON.stringify(p11C6After) === JSON.stringify(p11C6Snap),
+      JSON.stringify({ bars: p11C6Bars, snap: p11C6After, base: p11C6Snap }));
+    await page.evaluate(() => { delete window.__p11OldBtn; });
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('[data-tool="select"]').click();
+
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('[data-tool="select"]').click();
+
+    /* ---------- P2-1（去重）预览流水线：单次构建/预演、确认复用缓存、异常稳定 ---------- */
+    // 只读计数包装：GeoValidator.validateDocument 与 ActionEngine.execute；构建/预演次数来自 toolboxDiagnostics
+    await page.evaluate(() => {
+      if (!window.__p21Wrapped) {
+        window.__p21Wrapped = true;
+        window.__p21Perf = { validator: 0, engine: 0, diag: null };
+        const origValidate = window.GeoValidator.validateDocument;
+        window.GeoValidator.validateDocument = function (...args) {
+          window.__p21Perf.validator += 1;
+          return origValidate.apply(this, args);
+        };
+        const origExecute = window.__geo.actions.execute;
+        window.__geo.actions.execute = function (...args) {
+          window.__p21Perf.engine += 1;
+          return origExecute.apply(this, args);
+        };
+      }
+    });
+    const p21Start = () => page.evaluate(() => {
+      window.__p21Perf.validator = 0;
+      window.__p21Perf.engine = 0;
+      window.__p21Perf.diag = window.GeoApp.toolboxDiagnostics();
+    });
+    const p21End = () => page.evaluate(() => {
+      const now = window.GeoApp.toolboxDiagnostics();
+      const start = window.__p21Perf.diag;
+      return {
+        build: now.buildCalls - start.buildCalls,
+        trial: now.trialCalls - start.trialCalls,
+        validator: window.__p21Perf.validator,
+        engine: window.__p21Perf.engine
+      };
+    });
+    const p21Setup = async (text, view) => page.evaluate(({ text, view }) => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText(text, {});
+      api.state.view = view || { cx: 0, cy: 0, scale: 50 };
+      api.refresh();
+    }, { text, view: view || null });
+    const p21OpenTool = async (id) => {
+      await page.locator(`#toolboxCats [data-toolbox-tool="${id}"]`).click();
+      await page.waitForTimeout(80);
+    };
+    const p21ClickPoint = async (name) => {
+      const p = await tbPointScreen(name);
+      await page.mouse.click(p.x, p.y);
+      await page.waitForTimeout(90);
+    };
+    const p21Panel = () => page.evaluate(() => {
+      const info = window.GeoApp.toolboxState();
+      const btn = document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]');
+      const errEl = document.getElementById('toolboxError');
+      const wrap = document.getElementById('toolboxPreviewWrap');
+      return {
+        enabled: !!btn && !btn.disabled,
+        errorText: errEl ? errEl.textContent.replace(/\s+/g, ' ').trim() : '',
+        previewText: wrap ? wrap.textContent.replace(/\s+/g, ' ').trim() : '',
+        prompt: (document.getElementById('toolboxPrompt') || {}).textContent || '',
+        built: info.built,
+        session: info.session,
+        hidden: document.getElementById('toolboxPanel').classList.contains('hidden')
+      };
+    });
+    const p21ModelSnap = () => page.evaluate(() => {
+      const api = window.GeoApp;
+      return {
+        points: [...api.state.points.keys()],
+        shapes: api.state.shapes.map((s) => s.type + ':' + (s.a || '') + (s.b || '')),
+        conds: api.state.conditions.map((c) => c.kind || c.type),
+        hist: api.history().length
+      };
+    });
+
+    /* A1. 画布连续选点：每步仅构建一次，完成步仅一次预演 */
+    await p21Setup('点 A (0,0)\n点 B (3,0)');
+    await p21OpenTool('segment');
+    await p21Start();
+    await p21ClickPoint('A');
+    const p21PickA = await p21End();
+    await p21Start();
+    await p21ClickPoint('B');
+    const p21PickB = await p21End();
+    const p21PickPanel = await p21Panel();
+    check('P2-1 去重：画布连续选点每步只构建一次且完成步仅一次预演',
+      p21PickA.build === 1 && p21PickA.trial === 0 &&
+      p21PickB.build === 1 && p21PickB.trial === 1 && p21PickB.validator === 2 && p21PickB.engine === 1 &&
+      p21PickPanel.built && p21PickPanel.built.ok === true && p21PickPanel.enabled &&
+      JSON.stringify(p21PickPanel.built.actions) === JSON.stringify([{ type: 'createSegment', a: 'A', b: 'B' }]),
+      JSON.stringify({ pickA: p21PickA, pickB: p21PickB, panel: p21PickPanel }));
+
+    /* A2/A3/A4/A5. 参数修改、同值输入、普通面板重绘、清除参数、点击确认 */
+    await p21Setup('点 A (0,0)\n点 B (3,0)');
+    await p21OpenTool('circle');
+    await p21ClickPoint('A');
+    await p21Start();
+    await page.locator('#toolboxPanel [data-toolbox-key="radius"]').fill('3');
+    await page.waitForTimeout(120);
+    const p21Param = await p21End();
+    await p21Start();
+    await page.evaluate(() => {
+      const input = document.querySelector('#toolboxPanel [data-toolbox-key="radius"]');
+      input.value = '3';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const p21SameValue = await p21End();
+    check('P2-1 去重：修改数值参数仅一次构建与预演，同值输入不重复构建',
+      p21Param.build === 1 && p21Param.trial === 1 && p21Param.validator === 2 && p21Param.engine === 1 &&
+      p21SameValue.build === 0 && p21SameValue.trial === 0 &&
+      p21SameValue.validator === 0 && p21SameValue.engine === 0,
+      JSON.stringify({ param: p21Param, sameValue: p21SameValue }));
+
+    // 普通面板重绘：对象选齐后点击画布空白只触发提示与面板重绘，不得重建/预演
+    const p21Blank = await tbMathScreen(2, 1.5);
+    await p21Start();
+    await page.mouse.click(p21Blank.x, p21Blank.y);
+    await page.waitForTimeout(110);
+    const p21Redraw = await p21End();
+    const p21RedrawState = await page.evaluate(() => ({
+      notice: (document.getElementById('toolboxNotice') || {}).textContent || '',
+      builtOk: !!(window.GeoApp.toolboxState().built && window.GeoApp.toolboxState().built.ok),
+      enabled: !document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]').disabled
+    }));
+    check('P2-1 去重：普通面板重绘不触发构建或预演',
+      p21Redraw.build === 0 && p21Redraw.trial === 0 &&
+      p21Redraw.validator === 0 && p21Redraw.engine === 0 &&
+      /对象已经选齐|确认执行/.test(p21RedrawState.notice) &&
+      p21RedrawState.builtOk && p21RedrawState.enabled,
+      JSON.stringify({ redraw: p21Redraw, state: p21RedrawState }));
+
+    // 确认执行：复用已保存的预览结果，不再次构建/预演
+    await p21Start();
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(180);
+    const p21Confirm = await p21End();
+    const p21ConfirmState = await page.evaluate(() => ({
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+      circles: window.GeoApp.state.shapes.filter((s) => s.type === 'circle').map((s) => s.r),
+      hist: window.GeoApp.history().length
+    }));
+    check('P2-1 去重：确认阶段直接执行已预演 Action，不重复构建/预演',
+      p21Confirm.build === 0 && p21Confirm.trial === 0 &&
+      p21Confirm.engine === 1 && p21Confirm.validator === 1 &&
+      p21ConfirmState.hidden && p21ConfirmState.circles.length === 1 &&
+      Math.abs(p21ConfirmState.circles[0] - 3) < 1e-9,
+      JSON.stringify({ confirm: p21Confirm, state: p21ConfirmState }));
+
+    // 清除参数（点选对象步骤的清除按钮）：只重建一次（候选失败不预演），不因渲染重复构建
+    await p21Setup('点 A (0,0)\n点 B (3,0)');
+    await p21OpenTool('segment');
+    await p21ClickPoint('A');
+    await p21ClickPoint('B');
+    await p21Start();
+    await page.locator('#toolboxPanel [data-toolbox-clear="b"]').click();
+    await page.waitForTimeout(120);
+    const p21Clear = await p21End();
+    const p21ClearPanel = await p21Panel();
+    check('P2-1 去重：清除参数只重建一次且禁用确认，不重复预演/构建',
+      p21Clear.build === 1 && p21Clear.trial === 0 &&
+      p21ClearPanel.enabled === false && p21ClearPanel.built && p21ClearPanel.built.ok === false &&
+      p21ClearPanel.session && p21ClearPanel.session.toolId === 'segment' &&
+      p21ClearPanel.session.values && p21ClearPanel.session.values.b === '',
+      JSON.stringify({ clear: p21Clear, panel: p21ClearPanel }));
+    // 重选被清除的对象后可再次预览并正常确认
+    await p21Start();
+    await p21ClickPoint('B');
+    const p21Reselect = await p21End();
+    await p21Start();
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(180);
+    const p21ClearConfirm = await p21End();
+    const p21ClearDone = await page.evaluate(() => ({
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+      segs: window.GeoApp.state.shapes.filter((s) => s.type === 'segment' && s.a === 'A' && s.b === 'B').length
+    }));
+    check('P2-1 去重：重选对象后只重建一次，确认复用预览并创建线段',
+      p21Reselect.build === 1 && p21Reselect.trial === 1 &&
+      p21ClearConfirm.build === 0 && p21ClearConfirm.trial === 0 &&
+      p21ClearConfirm.engine === 1 && p21ClearDone.hidden && p21ClearDone.segs === 1,
+      JSON.stringify({ reselect: p21Reselect, confirm: p21ClearConfirm, done: p21ClearDone }));
+
+    /* A6 + C. 授权一致性：主确认与授权回调均复用预览，旧授权失效保护继续成立 */
+    await p21Setup('点 A (0,0)\n点 B (3,0)');
+    await p21OpenTool('length');
+    await p21ClickPoint('A');
+    await p21ClickPoint('B');
+    await page.locator('#toolboxPanel [data-toolbox-key="value"]').fill('5');
+    await page.waitForTimeout(120);
+    await p21Start();
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(220);
+    const p21AuthMain = await p21End();
+    const p21AuthBar = await page.evaluate(() => {
+      const el = document.querySelector('#toolboxMsg .redefine-confirm');
+      return {
+        hasBar: !!el,
+        id: el ? el.dataset.redefineId : null,
+        builtOk: !!(window.GeoApp.toolboxState().built && window.GeoApp.toolboxState().built.ok),
+        conds: window.GeoApp.state.conditions.length
+      };
+    });
+    check('P2-1 去重：产生授权条的主确认不重建/不重复预演，授权条仍要求确认',
+      p21AuthMain.build === 0 && p21AuthMain.trial === 0 &&
+      p21AuthBar.hasBar && p21AuthBar.conds === 0 && p21AuthBar.builtOk,
+      JSON.stringify({ main: p21AuthMain, bar: p21AuthBar }));
+
+    // 参数变化使旧授权失效（缓存更新同步失效）
+    await page.evaluate(() => { window.__p21OldBtn = document.querySelector('#toolboxMsg [data-redefine="confirm"]'); });
+    await p21Start();
+    await page.locator('#toolboxPanel [data-toolbox-key="value"]').fill('7');
+    await page.waitForTimeout(150);
+    const p21Change = await p21End();
+    const p21OldTrigger = await page.evaluate(() => {
+      document.getElementById('toast').textContent = '';
+      const btn = window.__p21OldBtn;
+      if (!btn) return { triggered: false };
+      document.body.appendChild(btn);
+      btn.click();
+      btn.remove();
+      return { triggered: true, bars: document.querySelectorAll('#toolboxMsg .redefine-confirm').length };
+    });
+    await page.waitForTimeout(180);
+    const p21OldResult = await page.evaluate(() => ({
+      toast: document.getElementById('toast').textContent,
+      conds: window.GeoApp.state.conditions.length,
+      b: window.GeoApp.getPositions().B
+    }));
+    check('P2-1 去重：参数变化缓存更新使旧授权失效且旧回调零执行',
+      p21Change.build === 1 && p21Change.trial === 1 &&
+      p21OldTrigger.triggered && p21OldTrigger.bars === 0 &&
+      p21OldResult.toast.includes('该授权已失效') &&
+      p21OldResult.conds === 0 && p21OldResult.b && Math.abs(p21OldResult.b.x - 3) < 1e-6,
+      JSON.stringify({ change: p21Change, oldResult: p21OldResult }));
+
+    // 新预览生成新授权条，授权回调复用预览执行
+    await p21Start();
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(220);
+    const p21NewBar = await p21End();
+    const p21NewBarId = await page.evaluate(() => {
+      const el = document.querySelector('#toolboxMsg .redefine-confirm');
+      return el ? el.dataset.redefineId : null;
+    });
+    await p21Start();
+    await page.locator('#toolboxMsg [data-redefine="confirm"]').click();
+    await page.waitForTimeout(240);
+    const p21AuthConfirm = await p21End();
+    const p21AuthDone = await page.evaluate(() => ({
+      conds: window.GeoApp.state.conditions.map((c) => ({ kind: c.kind || c.type, value: c.value })),
+      b: window.GeoApp.getPositions().B,
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+      bars: document.querySelectorAll('#toolboxMsg .redefine-confirm').length
+    }));
+    check('P2-1 去重：授权回调复用预览并执行，不重建/不重复预演',
+      p21NewBar.build === 0 && p21NewBar.trial === 0 && !!p21NewBarId &&
+      p21AuthConfirm.build === 0 && p21AuthConfirm.trial === 0 &&
+      p21AuthDone.hidden && p21AuthDone.bars === 0 &&
+      p21AuthDone.b && Math.abs(p21AuthDone.b.x - 7) < 1e-6 &&
+      p21AuthDone.conds.some((c) => c.kind === 'length' && Math.abs(c.value - 7) < 1e-9),
+      JSON.stringify({ newBar: p21NewBar, confirm: p21AuthConfirm, done: p21AuthDone }));
+    await page.evaluate(() => { delete window.__p21OldBtn; });
+
+    /* B. 异常稳定性：构建/验证/引擎异常均保存失败状态，后续渲染不得覆盖 */
+    const p21ExceptionFlow = async (label, installCode, marker) => {
+      await p21Setup('点 A (0,0)\n点 B (3,0)');
+      await p21OpenTool('circle');
+      await p21ClickPoint('A');
+      const before = await p21ModelSnap();
+      await page.evaluate(installCode);
+      await page.evaluate(() => {
+        const input = document.querySelector('#toolboxPanel [data-toolbox-key="radius"]');
+        input.value = '3';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await page.evaluate(() => { if (window.__p21RestoreFault) { window.__p21RestoreFault(); delete window.__p21RestoreFault; } });
+      await page.waitForTimeout(80);
+      const failed = await p21Panel();
+      const afterFail = await p21ModelSnap();
+      // 故障已移除；触发普通面板重绘：若渲染仍隐式重建会恢复为可确认，必须不发生
+      const blank = await tbMathScreen(2, 1.5);
+      await p21Start();
+      await page.mouse.click(blank.x, blank.y);
+      await page.waitForTimeout(110);
+      const redrawCounts = await p21End();
+      const afterRender = await p21Panel();
+      const afterRenderSnap = await p21ModelSnap();
+      check(`P2-1 异常稳定：${label}保存失败且禁用确认，渲染不覆盖异常、零副作用`,
+        failed.built && failed.built.ok === false && failed.enabled === false &&
+        failed.errorText.includes(marker) &&
+        afterRender.built && afterRender.built.ok === false &&
+        afterRender.enabled === false && afterRender.errorText === failed.errorText &&
+        redrawCounts.build === 0 && redrawCounts.trial === 0 &&
+        JSON.stringify(afterFail) === JSON.stringify(before) &&
+        JSON.stringify(afterRenderSnap) === JSON.stringify(before),
+        JSON.stringify({ label, failed, afterRender, redrawCounts, before, afterFail, afterRenderSnap }));
+      // 只有新的有效用户操作（修改参数）才允许重新构建预览并恢复可用
+      await p21Start();
+      await page.evaluate(() => {
+        const input = document.querySelector('#toolboxPanel [data-toolbox-key="radius"]');
+        input.value = '4';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      const recovered = await p21Panel();
+      const recoveryCounts = await p21End();
+      check(`P2-1 异常恢复：${label}后新的有效操作只重建一次并恢复可用`,
+        recoveryCounts.build === 1 && recoveryCounts.trial === 1 &&
+        recovered.built && recovered.built.ok === true && recovered.enabled === true,
+        JSON.stringify({ label, recoveryCounts, recovered }));
+      await page.locator('#toolboxPanel [data-toolbox-action="cancel"]').click();
+      await page.waitForTimeout(80);
+    };
+
+    await p21ExceptionFlow('候选构建异常',
+      () => {
+        const orig = window.GeoToolbox.build;
+        window.GeoToolbox.build = function () { throw new Error('build-boom'); };
+        window.__p21RestoreFault = () => { window.GeoToolbox.build = orig; };
+      }, 'build-boom');
+
+    await p21ExceptionFlow('基线验证异常',
+      () => {
+        const orig = window.GeoValidator.validateDocument;
+        let calls = 0;
+        window.GeoValidator.validateDocument = function (...args) {
+          calls += 1;
+          if (calls === 1) throw new Error('baseline-boom');
+          return orig.apply(this, args);
+        };
+        window.__p21RestoreFault = () => { window.GeoValidator.validateDocument = orig; };
+      }, 'baseline-boom');
+
+    await p21ExceptionFlow('结果验证异常',
+      () => {
+        const orig = window.GeoValidator.validateDocument;
+        let calls = 0;
+        window.GeoValidator.validateDocument = function (...args) {
+          calls += 1;
+          if (calls === 2) throw new Error('result-boom');
+          return orig.apply(this, args);
+        };
+        window.__p21RestoreFault = () => { window.GeoValidator.validateDocument = orig; };
+      }, 'result-boom');
+
+    await p21ExceptionFlow('沙箱 ActionEngine 异常',
+      () => {
+        const orig = window.__geo.actions.execute;
+        window.__geo.actions.execute = function () { throw new Error('sandbox-boom'); };
+        window.__p21RestoreFault = () => { window.__geo.actions.execute = orig; };
+      }, 'sandbox-boom');
+
+    /* ---------- P3-A/P3-B：诊断接口隔离、预检快照保护、预览不修改项目元数据 ---------- */
+    // P3-A1：toolboxState() 返回深拷贝，外部修改嵌套对象不影响内部缓存与实际执行
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (0,0)\n点 B (3,0)', {});
+      api.state.view = { cx: 0, cy: 0, scale: 50 };
+      api.refresh();
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="circle"]').click();
+    await page.waitForTimeout(80);
+    {
+      const pA = await tbPointScreen('A');
+      await page.mouse.click(pA.x, pA.y);
+      await page.waitForTimeout(80);
+    }
+    await page.locator('#toolboxPanel [data-toolbox-key="radius"]').fill('3');
+    await page.waitForTimeout(100);
+    const p3Isolation = await page.evaluate(() => {
+      const snapshot = () => JSON.stringify(window.GeoApp.toolboxState());
+      const orig = snapshot();
+      const origParsed = JSON.parse(orig);
+      const s1 = window.GeoApp.toolboxState();
+      s1.session.values.radius = '99';
+      s1.session.toolId = 'length';
+      s1.built.ok = false;
+      s1.built.error = 'hacked';
+      s1.built.actions[0].radius = 99;
+      s1.built.actions[0].type = 'createSegment';
+      s1.built.actions.push({ type: 'hack' });
+      s1.built.preview[0] = 'hacked';
+      s1.built.precheck.ok = false;
+      s1.built.precheck.category = 'hacked';
+      s1.built.precheck.issues.push({ code: 'HACK' });
+      const s2 = window.GeoApp.toolboxState();
+      return {
+        unchanged: snapshot() === orig,
+        sessionToolId: s2.session && s2.session.toolId,
+        sessionRadius: s2.session && s2.session.values && s2.session.values.radius,
+        action: s2.built && s2.built.actions && s2.built.actions[0],
+        actionsLength: s2.built && s2.built.actions && s2.built.actions.length,
+        precheckSame: JSON.stringify(s2.built && s2.built.precheck) === JSON.stringify(origParsed.built.precheck),
+        previewSame: JSON.stringify(s2.built && s2.built.preview) === JSON.stringify(origParsed.built.preview),
+        distinctRefs: s2.session.values !== s1.session.values &&
+          s2.built.actions !== s1.built.actions &&
+          s2.built.actions[0] !== s1.built.actions[0] &&
+          s2.built.precheck !== s1.built.precheck &&
+          s2.built.precheck.issues !== s1.built.precheck.issues &&
+          s2.built.preview !== s1.built.preview
+      };
+    });
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(150);
+    const p3IsolationRun = await page.evaluate(() => ({
+      circles: window.GeoApp.state.shapes.filter((s) => s.type === 'circle').map((s) => s.r),
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden')
+    }));
+    check('P3-A toolboxState 深拷贝隔离，外部修改嵌套数据不影响缓存与实际执行',
+      p3Isolation.unchanged && p3Isolation.sessionToolId === 'circle' && p3Isolation.sessionRadius === '3' &&
+      p3Isolation.action && p3Isolation.action.type === 'createCircle' &&
+      Math.abs(p3Isolation.action.radius - 3) < 1e-9 && p3Isolation.actionsLength === 1 &&
+      p3Isolation.precheckSame && p3Isolation.previewSame && p3Isolation.distinctRefs &&
+      p3IsolationRun.hidden && p3IsolationRun.circles.length === 1 &&
+      Math.abs(p3IsolationRun.circles[0] - 3) < 1e-9,
+      JSON.stringify({ p3Isolation, p3IsolationRun }));
+
+    // P3-A2：独立一致性保护——绕过 toolboxState 深拷贝直接污染内部缓存 Action，确认必须被拒绝
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (0,0)\n点 B (3,0)', {});
+      api.state.view = { cx: 0, cy: 0, scale: 50 };
+      api.refresh();
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="circle"]').click();
+    await page.waitForTimeout(80);
+    {
+      const pA = await tbPointScreen('A');
+      await page.mouse.click(pA.x, pA.y);
+      await page.waitForTimeout(80);
+    }
+    await page.evaluate(() => {
+      const origBuild = window.GeoToolbox.build;
+      window.__p3OrigBuild = origBuild;
+      window.__p3Captured = null;
+      window.GeoToolbox.build = function (...args) {
+        const res = origBuild.apply(this, args);
+        if (res && res.ok && !window.__p3Captured && Array.isArray(res.actions) &&
+          res.actions.some((a) => a.type === 'createCircle')) window.__p3Captured = res.actions;
+        return res;
+      };
+    });
+    await page.locator('#toolboxPanel [data-toolbox-key="radius"]').fill('3');
+    await page.waitForTimeout(100);
+    const p3Tamper = await page.evaluate(() => {
+      window.GeoToolbox.build = window.__p3OrigBuild;
+      delete window.__p3OrigBuild;
+      const captured = window.__p3Captured;
+      window.__p3Captured = null;
+      if (!captured) return { captured: false };
+      const before = JSON.stringify(window.GeoApp.toolboxState().built.actions);
+      captured[0].radius = 99;
+      const after = JSON.stringify(window.GeoApp.toolboxState().built.actions);
+      return { captured: true, before, after, mutated: captured[0].radius };
+    });
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(150);
+    const p3TamperRun = await page.evaluate(() => ({
+      toast: document.getElementById('toast').textContent,
+      circles: window.GeoApp.state.shapes.filter((s) => s.type === 'circle').length,
+      session: !!window.GeoApp.toolboxState().session,
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+      hist: window.GeoApp.history().length
+    }));
+    check('P3-A 预检快照独立保护：绕过深拷贝污染内部缓存 Action 后确认被拒绝且零执行',
+      p3Tamper.captured && /"radius":3/.test(p3Tamper.before) &&
+      /"radius":99/.test(p3Tamper.after) && p3Tamper.mutated === 99 &&
+      p3TamperRun.circles === 0 && p3TamperRun.session === false &&
+      p3TamperRun.toast.includes('模型已变化或原预览已失效') && p3TamperRun.hist === 2,
+      JSON.stringify({ p3Tamper, p3TamperRun }));
+
+    // P3-B：工具箱预览/取消/授权等待不得修改 state.meta.updatedAt；纯读取 getDocument 无副作用；真实变更仍更新时间
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (0,0)\n点 B (3,0)', {});
+      api.state.view = { cx: 0, cy: 0, scale: 50 };
+      api.refresh();
+    });
+    const p3b = await page.evaluate(() => ({
+      u0: window.GeoApp.state.meta.updatedAt,
+      hasGetDocument: typeof window.GeoApp.getDocument === 'function'
+    }));
+    await page.waitForTimeout(35);
+    const p3bPureRead = await page.evaluate(() => {
+      window.GeoApp.getDocument();
+      return window.GeoApp.state.meta.updatedAt;
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="circle"]').click();
+    await page.waitForTimeout(80);
+    {
+      const pA = await tbPointScreen('A');
+      await page.mouse.click(pA.x, pA.y);
+      await page.waitForTimeout(80);
+    }
+    await page.locator('#toolboxPanel [data-toolbox-key="radius"]').fill('3');
+    await page.waitForTimeout(100);
+    {
+      const blank = await tbMathScreen(2, 1.5);
+      await page.mouse.click(blank.x, blank.y);
+      await page.waitForTimeout(80);
+    }
+    const p3bAfterPreview = await page.evaluate(() => window.GeoApp.state.meta.updatedAt);
+    await page.locator('#toolboxPanel [data-toolbox-action="cancel"]').click();
+    await page.waitForTimeout(80);
+    const p3bAfterCancel = await page.evaluate(() => window.GeoApp.state.meta.updatedAt);
+    await page.locator('#toolboxCats [data-toolbox-tool="length"]').click();
+    await page.waitForTimeout(70);
+    for (const n of ['A', 'B']) {
+      const p = await tbPointScreen(n);
+      await page.mouse.click(p.x, p.y);
+      await page.waitForTimeout(70);
+    }
+    await page.locator('#toolboxPanel [data-toolbox-key="value"]').fill('5');
+    await page.waitForTimeout(80);
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(120);
+    const p3bAuthBar = await page.evaluate(() => ({
+      updatedAt: window.GeoApp.state.meta.updatedAt,
+      bars: document.querySelectorAll('#toolboxMsg .redefine-confirm').length
+    }));
+    await page.locator('#toolboxMsg [data-redefine="cancel"]').click();
+    await page.waitForTimeout(80);
+    await page.locator('#toolboxPanel [data-toolbox-action="cancel"]').click();
+    await page.waitForTimeout(80);
+    const p3bAfterAuthCancel = await page.evaluate(() => window.GeoApp.state.meta.updatedAt);
+    await page.waitForTimeout(30);
+    await page.evaluate(() => window.GeoApp.executeText('点 C (2,2)', {}));
+    await page.waitForTimeout(40);
+    const p3bAfterMutation = await page.evaluate(() => window.GeoApp.state.meta.updatedAt);
+    check('P3-B 工具箱预览/取消/授权等待不修改 updatedAt，纯读取无副作用，真实变更仍更新',
+      p3b.hasGetDocument && p3bPureRead === p3b.u0 &&
+      p3bAfterPreview === p3b.u0 && p3bAfterCancel === p3b.u0 &&
+      p3bAuthBar.bars === 1 && p3bAuthBar.updatedAt === p3b.u0 &&
+      p3bAfterAuthCancel === p3b.u0 && p3bAfterMutation > p3b.u0,
+      JSON.stringify({ p3b, p3bPureRead, p3bAfterPreview, p3bAfterCancel, p3bAuthBar, p3bAfterAuthCancel, p3bAfterMutation }));
+
+    /* ---------- P3-2/P3-3 回归：快速连续输入、双击确认不重复执行 ---------- */
+    // 1) 同一事件循环快速连续输入 5→7→5：每次变化一次构建/预演，最终按最后输入预览并执行
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (0,0)\n点 B (3,0)', {});
+      api.state.view = { cx: 0, cy: 0, scale: 50 };
+      api.refresh();
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="length"]').click();
+    await page.waitForTimeout(80);
+    for (const n of ['A', 'B']) {
+      const p = await tbPointScreen(n);
+      await page.mouse.click(p.x, p.y);
+      await page.waitForTimeout(70);
+    }
+    await p21Start();
+    await page.evaluate(() => {
+      const input = document.querySelector('#toolboxPanel [data-toolbox-key="value"]');
+      input.value = '5'; input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.value = '7'; input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.value = '5'; input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await page.waitForTimeout(100);
+    const p32RapidCounts = await p21End();
+    const p32RapidState = await page.evaluate(() => ({
+      values: window.GeoApp.toolboxState().session && window.GeoApp.toolboxState().session.values,
+      actions: window.GeoApp.toolboxState().built && window.GeoApp.toolboxState().built.actions
+    }));
+    check('P3-2/P3-3 快速连续输入：每次变化一次构建/预演，最终预览与最后输入一致',
+      p32RapidCounts.build === 3 && p32RapidCounts.trial === 3 &&
+      p32RapidState.values && p32RapidState.values.value === '5' &&
+      p32RapidState.actions && p32RapidState.actions.length === 1 &&
+      p32RapidState.actions[0].type === 'setDistance' &&
+      p32RapidState.actions[0].a === 'A' && p32RapidState.actions[0].b === 'B' &&
+      p32RapidState.actions[0].value === 5 && p32RapidState.actions[0].exact === '5',
+      JSON.stringify({ p32RapidCounts, p32RapidState }));
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(150);
+    const p32RapidBarText = await page.evaluate(() =>
+      (document.querySelector('#toolboxMsg .redefine-confirm') || {}).textContent || '');
+    await page.locator('#toolboxMsg [data-redefine="confirm"]').click();
+    await page.waitForTimeout(160);
+    const p32RapidDone = await page.evaluate(() => ({
+      conds: window.GeoApp.state.conditions.map((c) => ({ kind: c.kind || c.type, value: c.value })),
+      b: window.GeoApp.getPositions().B,
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden')
+    }));
+    check('P3-2/P3-3 快速连续输入后授权确认只执行最终预览 AB=5',
+      /AB = 5|半径 5/.test(p32RapidBarText) &&
+      p32RapidDone.hidden && p32RapidDone.b && Math.abs(p32RapidDone.b.x - 5) < 1e-6 &&
+      p32RapidDone.conds.length === 1 && p32RapidDone.conds[0].kind === 'length' &&
+      Math.abs(p32RapidDone.conds[0].value - 5) < 1e-9,
+      JSON.stringify({ p32RapidBarText, p32RapidDone }));
+
+    // 2) 双击主确认：只执行一次
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (0,0)\n点 B (3,0)', {});
+      api.state.view = { cx: 0, cy: 0, scale: 50 };
+      api.refresh();
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="circle"]').click();
+    await page.waitForTimeout(80);
+    {
+      const pA = await tbPointScreen('A');
+      await page.mouse.click(pA.x, pA.y);
+      await page.waitForTimeout(80);
+    }
+    await page.locator('#toolboxPanel [data-toolbox-key="radius"]').fill('3');
+    await page.waitForTimeout(100);
+    const p32MainDblBefore = await page.evaluate(() => ({
+      hist: window.GeoApp.history().length,
+      circles: window.GeoApp.state.shapes.filter((s) => s.type === 'circle').length
+    }));
+    await p21Start();
+    await page.evaluate(() => {
+      const b = document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]');
+      b.click();
+      b.click();
+    });
+    await page.waitForTimeout(160);
+    const p32MainDblCounts = await p21End();
+    const p32MainDblAfter = await page.evaluate(() => ({
+      circles: window.GeoApp.state.shapes.filter((s) => s.type === 'circle').map((s) => s.r),
+      hist: window.GeoApp.history().length,
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden')
+    }));
+    check('P3-2/P3-3 双击主确认只执行一次，历史只增加一次',
+      p32MainDblBefore.circles === 0 && p32MainDblBefore.hist === 2 &&
+      p32MainDblAfter.hidden && p32MainDblAfter.circles.length === 1 &&
+      Math.abs(p32MainDblAfter.circles[0] - 3) < 1e-9 &&
+      p32MainDblAfter.hist === p32MainDblBefore.hist + 1 &&
+      p32MainDblCounts.engine === 1,
+      JSON.stringify({ p32MainDblBefore, p32MainDblCounts, p32MainDblAfter }));
+
+    // 3) 双击授权条确认：只执行一次
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (0,0)\n点 B (3,0)', {});
+      api.state.view = { cx: 0, cy: 0, scale: 50 };
+      api.refresh();
+    });
+    await page.locator('#toolboxCats [data-toolbox-tool="length"]').click();
+    await page.waitForTimeout(80);
+    for (const n of ['A', 'B']) {
+      const p = await tbPointScreen(n);
+      await page.mouse.click(p.x, p.y);
+      await page.waitForTimeout(70);
+    }
+    await page.locator('#toolboxPanel [data-toolbox-key="value"]').fill('5');
+    await page.waitForTimeout(100);
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(150);
+    const p32BarDblBefore = await page.evaluate(() => ({
+      hist: window.GeoApp.history().length,
+      bars: document.querySelectorAll('#toolboxMsg .redefine-confirm').length
+    }));
+    await p21Start();
+    await page.evaluate(() => {
+      const b = document.querySelector('#toolboxMsg [data-redefine="confirm"]');
+      b.click();
+      b.click();
+    });
+    await page.waitForTimeout(160);
+    const p32BarDblCounts = await p21End();
+    const p32BarDblAfter = await page.evaluate(() => ({
+      conds: window.GeoApp.state.conditions.map((c) => ({ kind: c.kind || c.type, value: c.value })),
+      b: window.GeoApp.getPositions().B,
+      hist: window.GeoApp.history().length,
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
+      bars: document.querySelectorAll('#toolboxMsg .redefine-confirm').length
+    }));
+    check('P3-2/P3-3 双击授权条确认只执行一次，条件与历史不重复',
+      p32BarDblBefore.bars === 1 && p32BarDblBefore.hist === 2 &&
+      p32BarDblAfter.hidden && p32BarDblAfter.bars === 0 &&
+      p32BarDblAfter.conds.length === 1 && p32BarDblAfter.conds[0].kind === 'length' &&
+      Math.abs(p32BarDblAfter.conds[0].value - 5) < 1e-9 &&
+      p32BarDblAfter.b && Math.abs(p32BarDblAfter.b.x - 5) < 1e-6 &&
+      p32BarDblAfter.hist === p32BarDblBefore.hist + 1 &&
+      p32BarDblCounts.engine === 1,
+      JSON.stringify({ p32BarDblBefore, p32BarDblCounts, p32BarDblAfter }));
+
+    /* ---------- P3-D 失败分类：按错误来源/错误对象区分，不误报 unsupported ---------- */
+    const p3dSetup = async (text) => {
+      await page.evaluate((t) => {
+        const api = window.GeoApp;
+        api.newProject();
+        api.executeText(t, {});
+        api.state.view = { cx: 0, cy: 0, scale: 50 };
+        api.refresh();
+      }, text);
+    };
+    const p3dOpen = async (id) => {
+      await page.locator(`#toolboxCats [data-toolbox-tool="${id}"]`).click();
+      await page.waitForTimeout(80);
+    };
+    const p3dPick = async (names) => {
+      for (const n of names) {
+        const p = await tbPointScreen(n);
+        await page.mouse.click(p.x, p.y);
+        await page.waitForTimeout(70);
+      }
+    };
+    const p3dPanel = () => page.evaluate(() => {
+      const info = window.GeoApp.toolboxState();
+      const btn = document.querySelector('#toolboxPanel [data-toolbox-action="confirm"]');
+      const errEl = document.getElementById('toolboxError');
+      return {
+        enabled: !!btn && !btn.disabled,
+        ok: !!(info.built && info.built.ok),
+        category: info.built && info.built.precheck ? info.built.precheck.category : null,
+        domCategory: errEl ? (errEl.dataset.precheck || '') : '',
+        errorText: errEl ? errEl.textContent.replace(/\s+/g, ' ').trim() : '',
+        session: !!info.session,
+        hidden: document.getElementById('toolboxPanel').classList.contains('hidden')
+      };
+    });
+
+    // 1) 不支持的功能：验证器未加载 → unsupported
+    await p3dSetup('点 A (-2,0)\n点 B (2,0)');
+    await p3dOpen('midpoint');
+    await page.evaluate(() => { window.__p3dSavedValidator = window.GeoValidator; window.GeoValidator = null; });
+    await p3dPick(['A', 'B']);
+    const p3dUnsupported = await p3dPanel();
+    await page.evaluate(() => { window.GeoValidator = window.__p3dSavedValidator; delete window.__p3dSavedValidator; });
+    check('P3-D 不支持的功能归类 unsupported 且禁用确认',
+      !p3dUnsupported.ok && !p3dUnsupported.enabled &&
+      p3dUnsupported.category === 'unsupported' && p3dUnsupported.domCategory === 'unsupported' &&
+      /暂不支持预检查/.test(p3dUnsupported.errorText) && /几何验证器未加载/.test(p3dUnsupported.errorText),
+      JSON.stringify(p3dUnsupported));
+    await page.locator('#toolboxPanel [data-toolbox-action="cancel"]').click();
+    await page.waitForTimeout(80);
+
+    // 2) 几何构造失败：三点共线作高 → construction-failure
+    await p3dSetup('点 A (0,0)\n点 B (2,0)\n点 C (4,0)');
+    await p3dOpen('altitude');
+    await p3dPick(['A', 'B', 'C']);
+    const p3dConstruction = await p3dPanel();
+    check('P3-D 几何构造失败归类 construction-failure 且禁用确认',
+      !p3dConstruction.ok && !p3dConstruction.enabled &&
+      p3dConstruction.category === 'construction-failure' &&
+      p3dConstruction.domCategory === 'construction-failure' &&
+      /构造失败/.test(p3dConstruction.errorText) &&
+      /已在直线|垂足与起点重合/.test(p3dConstruction.errorText),
+      JSON.stringify(p3dConstruction));
+    await page.locator('#toolboxPanel [data-toolbox-action="cancel"]').click();
+    await page.waitForTimeout(80);
+
+    // 3) 数学约束冲突：共线三点构造三角形 → geometry-conflict
+    await p3dSetup('点 A (-2,0)\n点 B (0,0)\n点 C (2,0)');
+    await p3dOpen('triangle');
+    await p3dPick(['A', 'B', 'C']);
+    const p3dConflict = await p3dPanel();
+    check('P3-D 数学约束冲突归类 geometry-conflict 且禁用确认',
+      !p3dConflict.ok && !p3dConflict.enabled &&
+      p3dConflict.category === 'geometry-conflict' && p3dConflict.domCategory === 'geometry-conflict' &&
+      /几何冲突或退化/.test(p3dConflict.errorText),
+      JSON.stringify(p3dConflict));
+    await page.locator('#toolboxPanel [data-toolbox-action="cancel"]').click();
+    await page.waitForTimeout(80);
+
+    // 4) 未解决依赖：验证器返回 unresolved 问题 → geometry-unresolved，保留原始信息并可恢复
+    await p3dSetup('点 A (0,0)\n点 B (3,0)');
+    await p3dOpen('circle');
+    await p3dPick(['A']);
+    await page.evaluate(() => {
+      const orig = window.GeoValidator.validateDocument;
+      window.__p3dOrigValidate = orig;
+      let calls = 0;
+      window.GeoValidator.validateDocument = function (...args) {
+        calls += 1;
+        const result = orig.apply(this, args);
+        if (calls === 2) {
+          const base = Array.isArray(result.errors) ? result.errors : [];
+          return Object.assign({}, result, {
+            status: 'unresolved',
+            errors: base.concat([{
+              code: 'CONSTRAINT_UNRESOLVED', status: 'unresolved', level: 'error',
+              message: '缺少依赖点 Q 的位置', refs: ['Q']
+            }])
+          });
+        }
+        return result;
+      };
+    });
+    await page.locator('#toolboxPanel [data-toolbox-key="radius"]').fill('3');
+    await page.waitForTimeout(100);
+    const p3dUnresolved = await p3dPanel();
+    await page.evaluate(() => {
+      window.GeoValidator.validateDocument = window.__p3dOrigValidate;
+      delete window.__p3dOrigValidate;
+    });
+    check('P3-D 未解决依赖归类 geometry-unresolved 且禁用确认并保留原始信息',
+      !p3dUnresolved.ok && !p3dUnresolved.enabled &&
+      p3dUnresolved.category === 'geometry-unresolved' &&
+      p3dUnresolved.domCategory === 'geometry-unresolved' &&
+      /几何结果无法确定/.test(p3dUnresolved.errorText) &&
+      /缺少依赖点 Q 的位置/.test(p3dUnresolved.errorText),
+      JSON.stringify(p3dUnresolved));
+    await page.locator('#toolboxPanel [data-toolbox-key="radius"]').fill('4');
+    await page.waitForTimeout(100);
+    const p3dUnresolvedRestored = await p3dPanel();
+    check('P3-D 未解决依赖失败后输入有效参数恢复正常预览',
+      p3dUnresolvedRestored.ok && p3dUnresolvedRestored.enabled,
+      JSON.stringify(p3dUnresolvedRestored));
+    await page.locator('#toolboxPanel [data-toolbox-action="cancel"]').click();
+    await page.waitForTimeout(80);
+
+    // 5) 未知内部异常：验证器抛错 → error（非 unsupported），禁用确认、零副作用、渲染不覆盖、可恢复
+    await p3dSetup('点 A (0,0)\n点 B (3,0)');
+    await p3dOpen('circle');
+    await p3dPick(['A']);
+    const p3dSnapBefore = await page.evaluate(() => ({
+      hist: window.GeoApp.history().length,
+      shapes: window.GeoApp.state.shapes.length,
+      points: window.GeoApp.state.points.size
+    }));
+    await page.evaluate(() => {
+      const orig = window.GeoValidator.validateDocument;
+      window.__p3dOrigValidate = orig;
+      window.GeoValidator.validateDocument = function () { throw new Error('internal-boom'); };
+    });
+    await page.locator('#toolboxPanel [data-toolbox-key="radius"]').fill('3');
+    await page.waitForTimeout(100);
+    const p3dInternal = await p3dPanel();
+    const p3dSnapAfterFail = await page.evaluate(() => ({
+      hist: window.GeoApp.history().length,
+      shapes: window.GeoApp.state.shapes.length,
+      points: window.GeoApp.state.points.size
+    }));
+    await page.evaluate(() => {
+      window.GeoValidator.validateDocument = window.__p3dOrigValidate;
+      delete window.__p3dOrigValidate;
+    });
+    check('P3-D 未知内部异常归类 error 而非 unsupported，保留原始信息、禁用确认且零副作用',
+      !p3dInternal.ok && !p3dInternal.enabled &&
+      p3dInternal.category === 'error' && p3dInternal.category !== 'unsupported' &&
+      p3dInternal.domCategory === 'error' && /internal-boom/.test(p3dInternal.errorText) &&
+      /预演运行异常/.test(p3dInternal.errorText) &&
+      JSON.stringify(p3dSnapAfterFail) === JSON.stringify(p3dSnapBefore),
+      JSON.stringify({ p3dInternal, p3dSnapBefore, p3dSnapAfterFail }));
+    {
+      const blank = await tbMathScreen(2, 1.5);
+      await page.mouse.click(blank.x, blank.y);
+      await page.waitForTimeout(90);
+    }
+    const p3dInternalAfterRender = await p3dPanel();
+    check('P3-D 内部异常后普通渲染不覆盖失败状态且保持禁用',
+      !p3dInternalAfterRender.ok && !p3dInternalAfterRender.enabled &&
+      p3dInternalAfterRender.category === 'error' &&
+      p3dInternalAfterRender.errorText === p3dInternal.errorText,
+      JSON.stringify(p3dInternalAfterRender));
+    await page.locator('#toolboxPanel [data-toolbox-key="radius"]').fill('4');
+    await page.waitForTimeout(100);
+    const p3dRecovered = await p3dPanel();
+    await page.locator('#toolboxPanel [data-toolbox-action="confirm"]').click();
+    await page.waitForTimeout(160);
+    const p3dRecoveredDone = await page.evaluate(() => ({
+      circles: window.GeoApp.state.shapes.filter((s) => s.type === 'circle').map((s) => s.r),
+      hidden: document.getElementById('toolboxPanel').classList.contains('hidden')
+    }));
+    check('P3-D 内部异常后输入有效参数恢复正常并可确认执行',
+      p3dRecovered.ok && p3dRecovered.enabled &&
+      p3dRecoveredDone.hidden && p3dRecoveredDone.circles.length === 1 &&
+      Math.abs(p3dRecoveredDone.circles[0] - 4) < 1e-9,
+      JSON.stringify({ p3dRecovered, p3dRecoveredDone }));
+
+    // 6) 构建阶段 / 沙箱 ActionEngine 内部异常同样归类 error（非 unsupported）
+    await p3dSetup('点 A (0,0)\n点 B (3,0)');
+    await p3dOpen('circle');
+    await p3dPick(['A']);
+    await page.evaluate(() => {
+      const orig = window.GeoToolbox.build;
+      window.__p3dOrigBuild = orig;
+      window.GeoToolbox.build = function () { throw new Error('build-internal-boom'); };
+    });
+    await page.locator('#toolboxPanel [data-toolbox-key="radius"]').fill('3');
+    await page.waitForTimeout(100);
+    const p3dBuildError = await p3dPanel();
+    await page.evaluate(() => {
+      window.GeoToolbox.build = window.__p3dOrigBuild;
+      delete window.__p3dOrigBuild;
+    });
+    check('P3-D 构建阶段内部异常归类 error 且禁用确认',
+      !p3dBuildError.ok && !p3dBuildError.enabled &&
+      p3dBuildError.category === 'error' && p3dBuildError.domCategory === 'error' &&
+      /build-internal-boom/.test(p3dBuildError.errorText),
+      JSON.stringify(p3dBuildError));
+    await page.locator('#toolboxPanel [data-toolbox-key="radius"]').fill('4');
+    await page.waitForTimeout(100);
+    await page.evaluate(() => {
+      const orig = window.__geo.actions.execute;
+      window.__p3dOrigExec = orig;
+      window.__geo.actions.execute = function () { throw new Error('engine-internal-boom'); };
+    });
+    await page.locator('#toolboxPanel [data-toolbox-key="radius"]').fill('5');
+    await page.waitForTimeout(100);
+    const p3dEngineError = await p3dPanel();
+    await page.evaluate(() => {
+      window.__geo.actions.execute = window.__p3dOrigExec;
+      delete window.__p3dOrigExec;
+    });
+    check('P3-D 沙箱 ActionEngine 内部异常归类 error 且禁用确认',
+      !p3dEngineError.ok && !p3dEngineError.enabled &&
+      p3dEngineError.category === 'error' && p3dEngineError.domCategory === 'error' &&
+      /engine-internal-boom/.test(p3dEngineError.errorText),
+      JSON.stringify(p3dEngineError));
+    await page.locator('#toolboxPanel [data-toolbox-action="cancel"]').click();
+    await page.waitForTimeout(80);
+
+    await page.evaluate(() => window.GeoApp.newProject());
+    await page.locator('[data-tool="select"]').click();
+
     await page.evaluate(() => window.GeoApp.newProject());
     await page.locator('[data-dock="input"]').click();
     await page.locator('[data-mode="command"]').click();
@@ -3512,6 +5908,422 @@ function assert(cond, message) {
       Math.abs(multiAfter.b.x - multiPre.b.x) < 1e-9 &&
       /已失效/.test(multiAfter.toast),
       JSON.stringify({ multiBefore, multiBar, multiPre, multiAfter }));
+
+    /* ---------- 项目载入统一校验与事务式载入 ---------- */
+    const pLoadSnapshot = () => page.evaluate(() => {
+      const api = window.GeoApp;
+      const v = api.validation();
+      return {
+        points: [...api.state.points.entries()],
+        shapes: api.state.shapes,
+        conditions: api.state.conditions,
+        marks: {
+          lengths: [...api.state.marks.lengths],
+          angles: [...api.state.marks.angles],
+          lengthExact: [...api.state.marks.lengthExact]
+        },
+        extraAngles: [...api.state.extraAngles.entries()],
+        settings: api.state.settings,
+        view: api.state.view,
+        selection: api.state.selection,
+        history: api.history(),
+        meta: api.state.meta,
+        canvasHtml: document.getElementById('stage').innerHTML,
+        validation: { status: v.status, updatedAt: v.updatedAt, errors: (v.errors || []).map((e) => e.code) }
+      };
+    });
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (0,0)\n点 B (3,0)\n点 C (0,4)\n线段 AB\n三角形 ABC', {});
+      api.state.conditions.push({ id: 'c1', kind: 'length', a: 'A', b: 'B', value: 3, exact: '3', points: ['B'] });
+      api.refresh();
+    });
+    await page.waitForTimeout(100);
+    const pLoadBaseInfo = await page.evaluate(() => {
+      const api = window.GeoApp;
+      return {
+        points: [...api.state.points.keys()].sort().join(''),
+        shapes: api.state.shapes.length,
+        conds: api.state.conditions.map((c) => c.kind),
+        hist: api.history().length
+      };
+    });
+    const pLoadBefore = await pLoadSnapshot();
+    const pLoadBad = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const snap = () => JSON.parse(JSON.stringify(api.snapshot()));
+      const doc = () => JSON.parse(JSON.stringify(api.getDocument()));
+      const results = [];
+      const run = (name, payload, expect) => {
+        let res;
+        try {
+          res = api.loadProjectData(payload);
+        } catch (err) {
+          res = { ok: false, error: 'THREW:' + (err && err.message ? err.message : String(err)) };
+        }
+        results.push({ name, ok: res.ok, error: res.error || '', expect });
+      };
+      let s = snap();
+      s.points[0].type = 'unknownType';
+      run('unknownPointType', { format: 'nl2geometry', version: '2.0.0', snapshot: s }, /类型不合法/);
+      s = snap();
+      s.shapes.find((sh) => sh.type === 'segment').a = 'Z';
+      run('danglingShapeRef', { format: 'nl2geometry', version: '2.0.0', snapshot: s }, /不存在的点/);
+      s = snap();
+      s.conditions.push({ id: 'badLen', kind: 'length', a: 'A', b: 'B', value: -5 });
+      run('negativeLength', { format: 'nl2geometry', version: '2.0.0', snapshot: s }, /长度必须/);
+      s = snap();
+      s.conditions.push({ id: 'badAngle', kind: 'angle', a: 'A', v: 'B', b: 'C', value: 200 });
+      run('invalidAngle', { format: 'nl2geometry', version: '2.0.0', snapshot: s }, /角度必须/);
+      s = snap();
+      s.points[0].x = NaN;
+      run('nonFiniteCoord', { format: 'nl2geometry', version: '2.0.0', snapshot: s }, /有限数值/);
+      s = snap();
+      s.conditions.push({ id: 'badKind', kind: 'bogus', a: 'A', b: 'B' });
+      run('invalidConditionKind', { format: 'nl2geometry', version: '2.0.0', snapshot: s }, /类型不合法/);
+      s = snap();
+      s.points[0].type = 'badType';
+      run('validDocMalformedSnapshot', { format: 'nl2geometry', version: '2.0.0', document: doc(), snapshot: s }, /类型不合法/);
+      s = snap();
+      s.points[0].x += 10;
+      run('docSnapshotMismatch', { format: 'nl2geometry', version: '2.0.0', document: doc(), snapshot: s }, /不一致/);
+      const d = doc();
+      d.constraints.push({ id: 'k:bad', objectId: 'bad', type: 'distance', refs: ['p:A', 'p:B'], value: -2 });
+      run('invalidDocumentConstraint', { format: 'nl2geometry', version: '2.0.0', document: d }, /长度必须/);
+      run('malformedSnapshotOnly', { format: 'nl2geometry', version: '2.0.0', snapshot: { points: 'bad' } }, /结构不合法|缺少 points/);
+      s = snap();
+      s.points[0].color = 'red"><img src=x onerror="window.__xssColorLoad=1">';
+      run('invalidColorSnapshot', { format: 'nl2geometry', version: '2.0.0', snapshot: s }, /颜色.*不合法/);
+      const dColor = doc();
+      dColor.objects.find((o) => o.kind === 'point').color = 'red"><img src=x onerror="window.__xssColorLoad=1">';
+      run('invalidColorDocument', { format: 'nl2geometry', version: '2.0.0', document: dColor }, /颜色.*不合法/);
+      s = snap();
+      s.marks = { lengths: [123, null], angles: ['x'], lengthExact: [{}] };
+      run('malformedMarks', { format: 'nl2geometry', version: '2.0.0', snapshot: s }, /marks\.lengths/);
+      s = snap();
+      s.extraAngles = [['bad', null], [1]];
+      run('malformedExtraAngles', { format: 'nl2geometry', version: '2.0.0', snapshot: s }, /extraAngles\[0\]/);
+      s = snap();
+      s.extraAngles = [['key', { v: 'A', a: 'Z', b: 'B' }]];
+      run('danglingExtraAngleRef', { format: 'nl2geometry', version: '2.0.0', snapshot: s }, /extraAngles\[0\].*不存在的点/);
+      s = snap();
+      s.conditions.push({ id: 'badMeta', kind: 'shape', shapeType: 'rightTriangle', pts: ['A', 'B', 'C'], points: [], meta: { rightAngles: 123 } });
+      run('malformedConditionMeta', { format: 'nl2geometry', version: '2.0.0', snapshot: s }, /meta\.rightAngles/);
+      const dMeta = doc();
+      dMeta.constraints.push({
+        id: 'k:meta', objectId: 'm', type: 'shape', shape: 'rightTriangle', refs: ['p:A', 'p:B', 'p:C'],
+        legacy: { id: 'm', kind: 'shape', shapeType: 'rightTriangle', pts: ['A', 'B', 'C'], points: [], meta: { rightAngles: 123 } }
+      });
+      run('invalidLegacyMetaDocument', { format: 'nl2geometry', version: '2.0.0', document: dMeta }, /meta\.rightAngles/);
+      return results;
+    });
+    const pLoadAfter = await pLoadSnapshot();
+    const pLoadXss = await page.evaluate(() => ({
+      asked: window.__xssColorLoad || 0,
+      injectedImgs: document.querySelectorAll('#stage img').length
+    }));
+    check('非法项目载入均被拒绝、错误明确且当前模型/历史/元数据/画布完全不变',
+      pLoadBaseInfo.conds.includes('length') && pLoadBaseInfo.hist >= 2 &&
+      pLoadBad.every((r) => !r.ok && r.error && r.expect.test(r.error)) &&
+      pLoadXss.asked === 0 && pLoadXss.injectedImgs === 0 &&
+      JSON.stringify(pLoadAfter) === JSON.stringify(pLoadBefore),
+      JSON.stringify({ base: pLoadBaseInfo, bad: pLoadBad.map((r) => ({ name: r.name, ok: r.ok, error: r.error })), xss: pLoadXss, same: JSON.stringify(pLoadAfter) === JSON.stringify(pLoadBefore) }));
+
+    const pLoadContinue = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const histBefore = api.history().length;
+      const res = api.executeText('点 D (1,2)', {});
+      return {
+        errors: res.errors,
+        hasD: api.state.points.has('D'),
+        histBefore,
+        histAfter: api.history().length
+      };
+    });
+    check('非法载入失败后仍可正常继续编辑当前项目',
+      pLoadContinue.errors.length === 0 && pLoadContinue.hasD &&
+      pLoadContinue.histAfter === pLoadContinue.histBefore + 1,
+      JSON.stringify(pLoadContinue));
+
+    const pMoveGuard = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (0,0)\n点 B (3,0)\n线段 AB', {});
+      const before = JSON.stringify([...api.state.points.entries()]);
+      const badResults = [
+        api.executeActions([{ type: 'movePoint', name: 'A', patch: { x: NaN, y: 0 } }], { label: 'bad1' }),
+        api.executeActions([{ type: 'movePoint', name: 'A', patch: { x: 1, y: 2, type: 'free' } }], { label: 'bad2' }),
+        api.executeActions([{ type: 'movePoint', name: 'A', patch: { x: 1, y: 2, evil: 1 } }], { label: 'bad3' }),
+        api.executeActions([{ type: 'movePoint', name: 'A', patch: { x: 1, y: 2, a: 'B' } }], { label: 'bad4' })
+      ];
+      const afterBad = JSON.stringify([...api.state.points.entries()]);
+      const good = api.executeActions([{ type: 'movePoint', name: 'A', patch: { x: 2, y: 1 } }], { label: 'ok' });
+      const a = api.state.points.get('A');
+      return {
+        errors: badResults.map((r) => (r.errors || []).map((e) => e.error || '').join(' | ')),
+        unchanged: before === afterBad,
+        goodErrors: good.errors,
+        a: a ? { x: a.x, y: a.y } : null
+      };
+    });
+    check('movePoint 非法 patch（NaN/改类型/未知字段/改依赖）被拒绝且模型不变，合法移动正常',
+      pMoveGuard.errors.every((msg) => msg.length > 0) && pMoveGuard.unchanged &&
+      pMoveGuard.goodErrors.length === 0 && pMoveGuard.a &&
+      pMoveGuard.a.x === 2 && pMoveGuard.a.y === 1,
+      JSON.stringify(pMoveGuard));
+
+    const pLoadValidOld = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      const legacyDoc = {
+        version: '2.0.0',
+        objects: [
+          { id: 'p:A', kind: 'point', name: 'A', pointType: 'fixed', refs: {}, params: { x: 0, y: 0 }, color: '#111111' },
+          { id: 'p:B', kind: 'point', name: 'B', pointType: 'fixed', refs: {}, params: { x: 4, y: 0 }, color: '#111111' },
+          { id: 's:s1', kind: 'shape', shapeType: 'segment', refs: { a: 'p:A', b: 'p:B' }, params: {}, color: '#111111' }
+        ],
+        constraints: [
+          { id: 'k:k1', objectId: '1', type: 'distance', refs: ['p:A', 'p:B'], value: 4, exact: '4' }
+        ],
+        constructions: [],
+        settings: { grid: true, axes: true, showLabels: true },
+        view: { cx: 0, cy: 0, scale: 60 },
+        metadata: { name: '旧版项目', createdAt: 1, updatedAt: 2 }
+      };
+      const res = api.loadProjectData({ format: 'nl2geometry', version: '2.0.0', document: legacyDoc });
+      return {
+        ok: res.ok,
+        error: res.error,
+        points: [...api.state.points.keys()].sort().join(''),
+        shapes: api.state.shapes.map((s) => s.type),
+        conds: api.state.conditions.map((c) => c.kind),
+        name: api.state.meta.name
+      };
+    });
+    check('合法旧版本（v2.0 仅 document）项目可正常载入',
+      pLoadValidOld.ok && pLoadValidOld.points === 'AB' &&
+      pLoadValidOld.shapes.join(',') === 'segment' &&
+      pLoadValidOld.conds.join(',') === 'length' && pLoadValidOld.name === '旧版项目',
+      JSON.stringify(pLoadValidOld));
+
+    const pLoadOldConstraints = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      const pt = (name, x, y) => ({ id: 'p:' + name, kind: 'point', name, pointType: 'fixed', refs: {}, params: { x, y }, color: '#111111' });
+      const doc = {
+        version: '2.0.0',
+        objects: [
+          pt('A', 0, 0), pt('B', 4, 0), pt('C', 0, 3), pt('D', 4, 3), pt('O', 2, 1.5),
+          { id: 's:s1', kind: 'shape', shapeType: 'circle', refs: { center: 'p:O' }, params: { radius: 4 }, color: '#111111' }
+        ],
+        constraints: [
+          { id: 'k:k1', objectId: '1', type: 'given-distance', refs: ['p:A', 'p:B'], value: 4, exact: '4' },
+          { id: 'k:k2', objectId: '2', type: 'right-angle', refs: ['p:B', 'p:A', 'p:C'], value: 90 },
+          { id: 'k:k3', objectId: '3', type: 'equal-arc', refs: ['p:A', 'p:B', 'p:C', 'p:D'], center: 'p:O' },
+          { id: 'k:k4', objectId: '4', type: 'parallel', refs: ['p:A', 'p:B', 'p:C', 'p:D'] },
+          { id: 'k:k5', objectId: '5', type: 'perpendicular', refs: ['p:A', 'p:B', 'p:C', 'p:D'] }
+        ],
+        constructions: [],
+        settings: {},
+        view: { cx: 0, cy: 0, scale: 60 },
+        metadata: { name: '旧约束' }
+      };
+      const res = api.loadProjectData({ format: 'nl2geometry', version: '2.0.0', document: doc });
+      const conds = api.state.conditions.map((c) => c.kind);
+      const equalArc = api.state.conditions.find((c) => c.kind === 'equalArc');
+      return {
+        ok: res.ok,
+        error: res.error,
+        conds,
+        equalArcCenter: equalArc && equalArc.center,
+        equalArcCircleId: equalArc && equalArc.circleId,
+        givenValue: (api.state.conditions.find((c) => c.kind === 'givenLength') || {}).value
+      };
+    });
+    check('document-only 规范约束（given-distance/right-angle/equal-arc/parallel/perpendicular）完整映射载入',
+      pLoadOldConstraints.ok &&
+      JSON.stringify(pLoadOldConstraints.conds) ===
+      JSON.stringify(['givenLength', 'rightAngle', 'equalArc', 'parallel', 'perpendicular']) &&
+      pLoadOldConstraints.equalArcCenter === 'O' &&
+      pLoadOldConstraints.equalArcCircleId === 's1' &&
+      pLoadOldConstraints.givenValue === 4,
+      JSON.stringify(pLoadOldConstraints));
+
+    const pLoadStaleLegacy = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      const pt = (name, x, y) => ({ id: 'p:' + name, kind: 'point', name, pointType: 'fixed', refs: {}, params: { x, y }, color: '#111111' });
+      const doc = {
+        version: '2.0.0',
+        objects: [pt('A', 0, 0), pt('B', 5, 0)],
+        constraints: [{
+          id: 'k:k1', objectId: 'c1', type: 'distance', refs: ['p:A', 'p:B'], value: 5, exact: '5',
+          legacy: { id: 'c1', kind: 'length', a: 'A', b: 'B', value: 3, exact: '3', points: ['B'] }
+        }],
+        constructions: [],
+        settings: {},
+        view: { cx: 0, cy: 0, scale: 50 },
+        metadata: { name: 'stale-legacy' }
+      };
+      const res = api.loadProjectData({ format: 'nl2geometry', version: '2.0.0', document: doc });
+      const cond = api.state.conditions[0] || {};
+      return { ok: res.ok, error: res.error, kind: cond.kind, value: cond.value, exact: cond.exact };
+    });
+    check('document-only 载入以规范字段为准，陈旧 legacy 不覆盖约束语义',
+      pLoadStaleLegacy.ok && pLoadStaleLegacy.kind === 'length' &&
+      pLoadStaleLegacy.value === 5 && pLoadStaleLegacy.exact === '5',
+      JSON.stringify(pLoadStaleLegacy));
+
+    const pLoadSpecialDoc = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      const pt = (name, x, y) => ({ id: 'p:' + name, kind: 'point', name, pointType: 'fixed', refs: {}, params: { x, y }, color: '#111111' });
+      const doc = {
+        version: '2.0.0',
+        objects: [
+          pt('A', 0, 0), pt('B', 4, 0), pt('C', 4, 3), pt('D', 0, 3),
+          { id: 's:s1', kind: 'shape', shapeType: 'rectangle', refs: { points: ['p:A', 'p:B', 'p:C', 'p:D'] }, params: {}, color: '#111111' }
+        ],
+        constraints: [], constructions: [], settings: {}, view: { cx: 0, cy: 0, scale: 50 },
+        metadata: { name: '直接特殊 shapeType' }
+      };
+      const res = api.loadProjectData({ format: 'nl2geometry', version: '2.0.0', document: doc });
+      return {
+        ok: res.ok,
+        error: res.error,
+        points: [...api.state.points.keys()].sort().join(''),
+        shapes: api.state.shapes.map((s) => ({ type: s.type, shapeType: s.shapeType, pts: s.pts })),
+        status: api.validation().status
+      };
+    });
+    check('直接 special shapeType 文档通过校验并正确迁移为 polygon+shapeType 载入',
+      pLoadSpecialDoc.ok && pLoadSpecialDoc.points === 'ABCD' &&
+      pLoadSpecialDoc.shapes.length === 1 &&
+      pLoadSpecialDoc.shapes[0].type === 'polygon' &&
+      pLoadSpecialDoc.shapes[0].shapeType === 'rectangle' &&
+      JSON.stringify(pLoadSpecialDoc.shapes[0].pts) === JSON.stringify(['A', 'B', 'C', 'D']) &&
+      !!pLoadSpecialDoc.status,
+      JSON.stringify(pLoadSpecialDoc));
+
+    const pLoadValidMeta = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      const pt = (name, x, y) => ({ name, type: 'fixed', x, y, color: '#111111' });
+      const snap = {
+        points: [pt('A', 0, 0), pt('B', 4, 0), pt('C', 4, 3), pt('D', 0, 3)],
+        shapes: [],
+        conditions: [{
+          id: 'c1', kind: 'shape', shapeType: 'rectangle', pts: ['A', 'B', 'C', 'D'], points: [],
+          meta: {
+            rightAngles: ['A', 'B', 'C', 'D'],
+            equalSides: [['A', 'B'], ['C', 'D']],
+            parallelPairs: [[['A', 'B'], ['C', 'D']], [['A', 'D'], ['B', 'C']]]
+          }
+        }],
+        marks: { lengths: [], angles: [], lengthExact: [] },
+        extraAngles: []
+      };
+      const res = api.loadProjectData({ format: 'nl2geometry', version: '2.0.0', snapshot: snap });
+      const cond = api.state.conditions[0] || {};
+      const missingSnap = JSON.parse(JSON.stringify(snap));
+      delete missingSnap.conditions[0].meta;
+      const resMissing = api.loadProjectData({ format: 'nl2geometry', version: '2.0.0', snapshot: missingSnap });
+      return {
+        ok: res.ok,
+        error: res.error,
+        meta: cond.meta,
+        missingOk: resMissing.ok,
+        status: api.validation().status
+      };
+    });
+    check('合法 shape 条件 meta 可正常载入并渲染，缺失 meta 兼容',
+      pLoadValidMeta.ok && pLoadValidMeta.meta &&
+      pLoadValidMeta.meta.rightAngles.length === 4 &&
+      pLoadValidMeta.meta.equalSides.length === 2 &&
+      pLoadValidMeta.meta.parallelPairs.length === 2 &&
+      pLoadValidMeta.missingOk && !!pLoadValidMeta.status,
+      JSON.stringify(pLoadValidMeta));
+
+    const pLoadValidNew = await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (0,0)\n点 B (4,0)\n点 C (0,3)\n线段 AB\n三角形 ABC', {});
+      api.state.conditions.push({ id: 'c1', kind: 'length', a: 'A', b: 'B', value: 4, exact: '4', points: ['B'] });
+      api.refresh();
+      const payload = {
+        format: 'nl2geometry',
+        version: '2.0.0',
+        document: JSON.parse(JSON.stringify(api.getDocument())),
+        snapshot: JSON.parse(JSON.stringify(api.snapshot()))
+      };
+      const before = {
+        points: [...api.state.points.keys()].sort().join(''),
+        shapes: api.state.shapes.length,
+        conds: api.state.conditions.map((c) => c.kind).join(',')
+      };
+      api.newProject();
+      const res = api.loadProjectData(payload);
+      const after = {
+        points: [...api.state.points.keys()].sort().join(''),
+        shapes: api.state.shapes.length,
+        conds: api.state.conditions.map((c) => c.kind).join(',')
+      };
+      return { ok: res.ok, error: res.error, before, after };
+    });
+    check('合法新版本（document+snapshot 一致）项目可正常载入',
+      pLoadValidNew.ok && pLoadValidNew.before.points === 'ABC' &&
+      JSON.stringify(pLoadValidNew.before) === JSON.stringify(pLoadValidNew.after),
+      JSON.stringify(pLoadValidNew));
+
+    // 非法自动保存数据：初始化恢复应被拒绝且回退到可用初始状态
+    await page.waitForTimeout(750);
+    await page.evaluate(() => {
+      localStorage.setItem('nl2geometry.autosave.v2', JSON.stringify({
+        format: 'nl2geometry', version: '2.0.0',
+        snapshot: {
+          points: [{ name: 'A', type: 'bogus', x: 0, y: 0 }],
+          shapes: [{ id: 's1', type: 'segment', a: 'X', b: 'Y' }],
+          conditions: []
+        },
+        document: { version: '2.0.0', objects: [], constraints: [], constructions: [] }
+      }));
+    });
+    await page.goto(pathToFileURL(FILE).href + '?restore=corrupt', { waitUntil: 'load' });
+    await page.waitForFunction(() => window.GeoApp && window.__geo, null, { timeout: 8000 });
+    await page.waitForTimeout(320);
+    const pLoadCorruptAutosave = await page.evaluate(() => {
+      const api = window.GeoApp;
+      const edit = api.executeText('点 Q (2,2)', {});
+      return {
+        points: [...api.state.points.keys()].sort().join(''),
+        allTyped: [...api.state.points.values()].every((p) => typeof p.type === 'string' && p.type !== 'bogus'),
+        hasQ: api.state.points.has('Q'),
+        editErrors: edit.errors.length,
+        validation: api.validation().status
+      };
+    });
+    check('非法自动保存数据不会破坏启动/当前模型且可继续编辑',
+      pLoadCorruptAutosave.allTyped && pLoadCorruptAutosave.hasQ &&
+      pLoadCorruptAutosave.editErrors === 0 && !!pLoadCorruptAutosave.validation,
+      JSON.stringify(pLoadCorruptAutosave));
+
+    // 自动保存：有挂起修改时在卸载/刷新前立即落盘（不等待 600ms 定时器）
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 T (2,3)', {});
+    });
+    await page.goto(pathToFileURL(FILE).href + '?restore=flush', { waitUntil: 'load' });
+    await page.waitForFunction(() => window.GeoApp && window.__geo, null, { timeout: 8000 });
+    await page.waitForTimeout(320);
+    const pFlushRestored = await page.evaluate(() => ({
+      points: [...window.GeoApp.state.points.keys()].sort().join(''),
+      hasT: window.GeoApp.state.points.has('T')
+    }));
+    check('自动保存在卸载前立即落盘（不等待 600ms 定时器）',
+      pFlushRestored.hasT && pFlushRestored.points.includes('T'),
+      JSON.stringify(pFlushRestored));
 
     /* ---------- 自动保存恢复 ---------- */
     await page.evaluate(() => {

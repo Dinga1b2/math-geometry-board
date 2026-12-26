@@ -267,5 +267,63 @@ test('未启用坐标求解时返回 pending', () => {
   assert(codes(res).includes('POSITIONS_PENDING'), codes(res).join(','));
 });
 
+test('显式 scope=line 的垂足在内部/端点/延长线均合法，且与是否存在线段对象无关', () => {
+  const cases = [
+    { p: [2, 3], label: '内部' },
+    { p: [0, 3], label: '端点A' },
+    { p: [4, 3], label: '端点B' },
+    { p: [6, 3], label: '延长线' }
+  ];
+  for (const item of cases) {
+    const withSeg = Validator.validateDocument(doc([
+      pt('A', 0, 0), pt('B', 4, 0), pt('C', item.p[0], item.p[1]),
+      shape('segment', { a: 'p:A', b: 'p:B' }),
+      derived('D', 'foot', { from: 'p:C', a: 'p:A', b: 'p:B' }, { scope: 'line' })
+    ]));
+    const withoutSeg = Validator.validateDocument(doc([
+      pt('A', 0, 0), pt('B', 4, 0), pt('C', item.p[0], item.p[1]),
+      derived('D', 'foot', { from: 'p:C', a: 'p:A', b: 'p:B' }, { scope: 'line' })
+    ]));
+    assert(!codes(withSeg).includes('FOOT_OUT_OF_RANGE'), `${item.label}(有线段)：` + codes(withSeg).join(','));
+    assert(!codes(withoutSeg).includes('FOOT_OUT_OF_RANGE'), `${item.label}(无线段)：` + codes(withoutSeg).join(','));
+    assert(withSeg.status === withoutSeg.status, `${item.label} 状态不一致：${withSeg.status} vs ${withoutSeg.status}`);
+    assert(JSON.stringify(codes(withSeg)) === JSON.stringify(codes(withoutSeg)),
+      `${item.label} 校验结果不一致：${codes(withSeg)} vs ${codes(withoutSeg)}`);
+  }
+});
+
+test('显式 scope=segment 的垂足即使没有线段对象仍检查范围', () => {
+  const cases = [
+    { p: [2, 3], ok: true, label: '内部' },
+    { p: [0, 3], ok: true, label: '端点A' },
+    { p: [4, 3], ok: true, label: '端点B' },
+    { p: [6, 3], ok: false, label: '延长线' },
+    { p: [-2, 3], ok: false, label: '反向延长线' }
+  ];
+  for (const item of cases) {
+    const res = Validator.validateDocument(doc([
+      pt('A', 0, 0), pt('B', 4, 0), pt('C', item.p[0], item.p[1]),
+      derived('D', 'foot', { from: 'p:C', a: 'p:A', b: 'p:B' }, { scope: 'segment' })
+    ]));
+    const has = codes(res).includes('FOOT_OUT_OF_RANGE');
+    assert(has !== item.ok, `${item.label} 期望${item.ok ? '合法' : 'FOOT_OUT_OF_RANGE'}，实际：${codes(res).join(',')}`);
+  }
+});
+
+test('缺少 scope 的旧文档仍按历史线段对象规则检查范围（兼容）', () => {
+  const inside = Validator.validateDocument(doc([
+    pt('A', 0, 0), pt('B', 4, 0), pt('P', 2, 3),
+    shape('segment', { a: 'p:A', b: 'p:B' }),
+    derived('F', 'foot', { from: 'p:P', a: 'p:A', b: 'p:B' })
+  ]));
+  const outside = Validator.validateDocument(doc([
+    pt('A', 0, 0), pt('B', 4, 0), pt('P', 6, 3),
+    shape('segment', { a: 'p:A', b: 'p:B' }),
+    derived('F', 'foot', { from: 'p:P', a: 'p:A', b: 'p:B' })
+  ]));
+  assert(!codes(inside).includes('FOOT_OUT_OF_RANGE'), codes(inside).join(','));
+  assert(codes(outside).includes('FOOT_OUT_OF_RANGE'), codes(outside).join(','));
+});
+
 console.log(failures.length ? '\n' + failures.length + ' FAILURE(S)' : '\nALL PASS  (' + passed + ' passed)');
 if (failures.length) process.exit(1);
