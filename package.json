@@ -1,6 +1,6 @@
 {
   "name": "nl2geometry",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "private": true,
   "description": "NL2Geometry 原生 HTML/CSS/JS 二维几何构造系统",
   "scripts": {
@@ -11,7 +11,8 @@
     "test:dsl": "node tests/dsl-integration.test.js",
     "test:e2e": "node tests/e2e.test.js",
     "package": "node tools/package-release.js",
-    "verify:package": "node tools/verify-package.js"
+    "verify:package": "node tools/verify-package.js",
+    "test:functions-e2e": "node tests/functions-e2e.js"
   },
   "engines": {
     "node": ">=20"

@@ -39,7 +39,6 @@ NL2Geometry 是一个**本地优先、纯前端、可离线运行**的二维几�
 - 几何验证器检查退化图形、交点/垂足范围、约束冲突、未解决依赖与自由参数。
 - 构造历史：撤销、重做、历史列表跳转。
 - 步骤回放：按历史构造步骤逐步演示。
-- 练习模式：内置练习任务，支持检查答案与显示答案。
 - 工具箱安全机制：沙箱预演拦截已知退化构造，预览/确认只执行已预演 Action；改写手动点需授权确认；参数或模型变化会使旧授权失效。
 
 ### 项目与导出
@@ -48,6 +47,15 @@ NL2Geometry 是一个**本地优先、纯前端、可离线运行**的二维几�
 - 本地自动保存（`localStorage`），刷新后可恢复；页面隐藏/卸载前会立即落盘挂起修改。
 - 导出独立 Python 绘图程序（Matplotlib）与含构造步骤的 HTML 讲义。
 - 「程序代码」面板查看/复制/下载生成的 Python 代码。
+
+### 函数图像与交点（F1.1 / F1.2，v2.1.2 新增）
+
+- **函数表达式与精确求值（F1.1）**：支持一次函数、二次函数与常数函数；支持有理系数、分数与常用多重符号输入，内部使用有理数与二次根式精确表示，提供精确值比较、数值近似、定义域（闭/开/半开区间）及两函数交点求解（相交、相切、重合、无交点分类）。
+- **SVG 函数渲染（F1.2 阶段 1）**：独立渲染模块根据视口与定义域采样，二次函数在顶点处锚定并做有上限自适应细分；处理开闭端点、无效求值断线、视口裁剪、交点标记与选中高亮；不使用 `eval`/`Function`，所有坐标经外部 `toScreenX/toScreenY` 转换。
+- **函数面板与会话（F1.2 阶段 2）**：左侧「函数图像」面板支持添加、编辑、隐藏/显示、删除函数与基础校验提示；函数条目、交点缓存仅存在于当前页面临时会话，**不写入 GeometryDocument、撤销历史、自动保存或项目文件**，刷新或切换项目后会丢失（界面已明确提示）。
+- **交点选择与创建几何点（F1.2 阶段 3）**：交点候选按“函数对 + 结果内索引”区分，可在画布命中圆或面板列表选择；点击“创建几何点”先显示名称、精确/近似坐标与风险预览，确认后仅通过标准 `createPoint` Action 创建普通固定点（可撤销/重做、参与后续构造）；坐标使用有限近似值，`exactX/exactY` 仅作为显示信息；支持精确重复拦截、近似重合风险提示、点名冲突与超安全范围拦截。
+- **交点判重与风险规则**：浮点坐标严格相等直接判重；否则结合现有 `exactX/exactY` 经可信精确解析与代数规范化比较，并要求浮点差落在 12 位存储舍入相容的极小误差内；近似风险按屏幕约 7px 阈值提示并随视口缩放变化，仅提示风险、由用户确认是否继续。
+- **交点的几何一致性**：函数定义变化、隐藏/删除函数不会移动或删除已创建的几何点；清空画布、新建/打开项目会清空函数会话并重置面板；函数面板交互不拦截几何对象的正常点击、拖动与选择。
 
 ## 技术特点与运行环境
 
@@ -74,16 +82,17 @@ NL2Geometry 是一个**本地优先、纯前端、可离线运行**的二维几�
 ```bash
 # Node.js >= 20
 npm ci            # 安装唯一开发依赖 playwright-core
-npm test          # 运行完整测试（环境检查 + 单元 + Python + DSL + 浏览器 E2E）
+npm test          # 运行完整测试（环境检查 + 单元 + Python + DSL + 浏览器 E2E + 函数面板 E2E）
 ```
 
 按需运行单个阶段：
 
 ```bash
 npm run test:env     # Python 测试环境检查
-npm run test:unit    # 18 个单元测试套件
+npm run test:unit    # 23 个单元测试套件
 npm run test:dsl     # DSL 集成测试
 npm run test:e2e     # 浏览器端到端测试（需要本机 Edge）
+npm run test:functions-e2e # 函数面板与交点创建浏览器回归（需要本机 Edge）
 npm run test:python  # 生成代码的 Python 语法/独立运行诊断
 ```
 
@@ -97,7 +106,7 @@ $env:PYTHON = "C:\Users\<用户名>\AppData\Local\Programs\Python\Python313\pyth
 ## 本地离线使用说明
 
 - **完全离线**：页面不加载任何外部 CDN、字体、统计脚本或远程 API；断网、内网、U 盘拷贝场景均可直接使用。
-- **双击即用**：仓库按 `file://` 方式设计，`index.html` 直接双击即可运行，无需本地服务端（`index.html` 引用的 21 个脚本与 1 个样式表全部位于仓库本地）。
+- **双击即用**：仓库按 `file://` 方式设计，`index.html` 直接双击即可运行，无需本地服务端（`index.html` 引用的 25 个脚本与 1 个样式表全部位于仓库本地）。
 - **数据本地保存**：
   - 项目「保存」会直接下载 JSON 文件到浏览器下载目录；
   - 自动保存写入当前浏览器的 `localStorage`（键名 `nl2geometry.autosave.v2`），刷新/重开同一文件地址可恢复；不同浏览器或清理站点数据后不会保留自动保存内容。
@@ -108,52 +117,54 @@ $env:PYTHON = "C:\Users\<用户名>\AppData\Local\Programs\Python\Python313\pyth
 
 项目采用「单元测试 + DSL 集成测试 + Python 独立运行诊断 + 真实浏览器 E2E」的多层测试，全部通过命令行执行（详见 `TESTING.md`）。
 
-### 当前版本（v2.1.1）实测结果（2026-12-26）
+### 当前版本（v2.1.2）实测结果（2026-12-27）
 
 | 阶段 | 结果 | 说明 |
 |---|---|---:|
 | Python 测试环境检查 | pass | Python 3.13.2 / matplotlib 3.10.8 / 中文字体可用 |
-| JavaScript 单元测试 | pass | 18 个套件，237 条断言，0 失败 |
+| JavaScript 单元测试 | pass | 23 个套件，528 条断言，0 失败（含 F1.1 核心/求解器与 F1.2 渲染/面板/交点 5 个函数测试套件） |
 | DSL 集成测试 | pass | 35 条断言 |
-| 浏览器 E2E（`file://`） | pass | 340 条断言，覆盖命令/引导/NL/画布/工具箱/持久化/导入导出等，无控制台或脚本错误 |
-| Python 语法检查与独立运行 | pass | 生成代码 `py_compile` 与 Agg 后端独立运行成功 |
+| 浏览器 E2E（`file://`） | pass | 335 条断言，覆盖命令/引导/NL/画布/工具箱/持久化/导入导出等，无控制台或脚本错误 |
+| 函数面板 E2E（`file://`） | pass | 34 条断言，覆盖交点选择、预览/取消/确认、精确重复与近似风险、点名冲突、撤销/重做、函数显隐与已创建点独立、预览期间几何变化二次确认、创建来源与点身份 |
+| Python 语法检查与独立运行 | pass | 生成代码 `py_compile` 与 Agg 后端独立运行成功（共 2 条断言） |
 | 发布包校验 | 见发布包说明 | `npm run verify:package` 逐文件比对 ZIP 与源码及 SHA-256 |
 
-测试覆盖重点包括：核心数据结构与几何算法、求解器各阶段与回滚、Action Schema/Engine 原子事务、DSL/引导/自然语言入口一致性、精确数、预设与界面元数据、历史撤销重做、存储与自动保存、导入导出、工具箱 14 工具与沙箱预演、授权绑定与过期回调、项目载入统一校验（非法类型/引用/数值/颜色/meta/一致性）及失败零污染。
+合计断言数量：**934**（528 单元 + 35 DSL + 335 E2E + 34 函数面板 E2E + 2 Python）。
+
+测试覆盖重点包括：核心数据结构与几何算法、求解器各阶段与回滚、Action Schema/Engine 原子事务、DSL/引导/自然语言入口一致性、精确数、预设与界面元数据、历史撤销重做、存储与自动保存、导入导出、工具箱 14 工具与沙箱预演、授权绑定与过期回调、项目载入统一校验（非法类型/引用/数值/颜色/meta/一致性）及失败零污染、函数精确求值与定义域、交点求解与分类、函数 SVG 自适应采样与裁剪、函数面板会话与交点创建、精确重复与近似风险、函数面板浏览器回归。
 
 ### 测试边界与说明
 
-- E2E 目前依赖 **Windows + 本机 Microsoft Edge**，尚未配置跨平台 CI；缺少 Edge 或 `playwright-core` 时测试会明确输出 `SKIP` 并以非零退出码结束，不会被计为通过。
+- E2E 与函数面板 E2E 目前依赖 **Windows + 本机 Microsoft Edge**，尚未配置跨平台 CI；缺少 Edge 或 `playwright-core` 时测试会明确输出 `SKIP` 并以非零退出码结束，不会被计为通过。
 - Python 相关测试需要可用的 Python 3.9+ 与 `matplotlib`，缺失时报告明确安装/解释器修复方式。
 - `tests/toolbox-perf.js` 是独立的工具箱性能/调用次数统计脚本（`node tests/toolbox-perf.js`），不纳入 `npm test` 的断言门禁。
 
 ## 发布版本与下载方式
 
-- **当前版本**：**v2.1.1**（`package.json` / `package-lock.json` 版本号 `2.1.1`）。
+- **当前版本**：**v2.1.2**（`package.json` / `package-lock.json` 版本号 `2.1.2`；属于 v2.1.x 系列的 F1.2 函数模块发布准备版本）。
 - **版本信息**：
-  - v2.1.1 交付说明见 [`DELIVERY.md`](DELIVERY.md)（包含版本关系、变更摘要、运行要求、文件清单、测试结果与已知限制）；
+  - v2.1.2 交付说明见 [`DELIVERY.md`](DELIVERY.md)（包含版本关系、F1.1/F1.2 变更摘要、运行要求、文件清单、测试结果与已知限制）；
   - 测试环境与命令见 [`TESTING.md`](TESTING.md)；
   - 许可证见 [`LICENSE`](LICENSE)（MIT License）。
-- **v2.1.1 版本说明**：
-  - v2.1.1 是完整交付版本：在 v2.1.0 功能代码不变的前提下，补充根目录 `README.md` 与 `LICENSE`，更新 `DELIVERY.md` / `TESTING.md`，并将版本号统一为 `2.1.1`；`v2.1.0` 标签保留在提交 `8736bb4`，不移动、不删除。
-  - v2.1.0 引入的主要功能与修复（v2.1.1 完整包含）：
-    - 新增可视化构造工具箱（14 工具、预览/确认/取消、沙箱预演、授权绑定与过期回调防护、单次预演缓存）；
-    - 项目载入统一校验与事务式载入（document/snapshot 结构语义、一致性校验、失败零污染、异常回滚）；
-    - 自动保存卸载前落盘、颜色/条件 meta/marks+extraAngles/movePoint 校验等发布前缺陷修复。
+- **v2.1.2 版本说明**：
+  - 在 `v2.1.1`（提交 `ea49660`）基础上集成 F1.1 函数核心引擎与 F1.2 函数图像/面板/交点创建功能：新增 `js/functions/` 四个模块（`function-core.js`、`function-solver.js`、`function-render.js`、`function-panel.js`），`index.html` 按依赖顺序加载并在左侧新增「函数图像」面板，`js/app.js` 在 `render()` 中接入独立临时函数图层与交点创建确认链路。
+  - 函数数据为当前页面临时会话，不写入 `GeometryDocument`、撤销历史、自动保存或项目文件；仅用户确认创建的普通固定点进入几何模型与历史。
+  - 本版本不修改几何核心、几何求解器、验证器、Action 引擎语义；不修改既有 E2E 断言（335 项保持通过）。
+  - 历史版本：`v2.1.1`（`ea49660`）为文档交付版本；`v2.1.0` 引入可视化工具箱与载入事务等；对应标签不移动、不删除。
 - **下载/获取方式**：
   - 源码：直接使用本仓库（`git clone` 或下载仓库 ZIP），打开 `index.html`；
-  - 发布包：执行 `npm run package` 会在 `release/` 目录生成 `nl2geometry-v2.1.1.zip` 及校验文件 `nl2geometry-v2.1.1.sha256.txt`（`release/` 为 `.gitignore` 排除的构建产物，不随源码仓库提交）；
-  - 在 GitHub 上发布时，请将生成的 `nl2geometry-v2.1.1.zip` 与 `nl2geometry-v2.1.1.sha256.txt` 作为 Release 附件上传，并附上对应提交说明；**注意 `release/` 目录中的旧版本包（如 v2.1.0、v2.0.0）不是最新版本，请勿误用**。
+  - 发布包：执行 `npm run package` 会在 `release/` 目录生成 `nl2geometry-v2.1.2.zip` 及校验文件 `nl2geometry-v2.1.2.sha256.txt`（`release/` 为 `.gitignore` 排除的构建产物，不随源码仓库提交）；
+  - 在 GitHub 上发布时，请将生成的 `nl2geometry-v2.1.2.zip` 与 `nl2geometry-v2.1.2.sha256.txt` 作为 Release 附件上传，并附上对应提交说明；**注意 `release/` 目录中的旧版本包（v2.1.1、v2.1.0、v2.0.0 等）不是最新版本，请勿误用**。
 - **发布校验命令**（在工作树干净、已提交的源码上执行）：
 
 ```bash
 npm test
-npm run package          # 生成 release/nl2geometry-v2.1.1.zip 与 .sha256.txt（脏树会中止）
+npm run package          # 生成 release/nl2geometry-v2.1.2.zip 与 .sha256.txt（脏树会中止）
 npm run verify:package   # 逐文件比对 ZIP 与源码 SHA-256，并核对 .sha256.txt
-sha256sum release/nl2geometry-v2.1.1.zip
+sha256sum release/nl2geometry-v2.1.2.zip
 ```
 
-> 说明：发布包内容与仓库文件集合一致（`tools/package-release.js` 会自动收集源码与文档，排除 `node_modules/`、`.git/`、`release/` 等）；若在打包后又新增或修改了仓库文件（例如更新文档或补充 LICENSE/README），需重新执行 `npm run package` 并通过 `npm run verify:package` 后再发布。
+> 说明：发布包内容与仓库文件集合一致（`tools/package-release.js` 会自动收集源码与文档，排除 `node_modules/`、`.git/`、`release/`、缓存与临时文件等）；若在打包后又新增或修改了仓库文件（例如更新文档），需重新执行 `npm run package` 并通过 `npm run verify:package` 后再发布。
 
 ## 已知限制
 
@@ -170,6 +181,10 @@ sha256sum release/nl2geometry-v2.1.1.zip
 - 项目颜色字段只接受 `#rrggbb` 十六进制颜色；使用 CSS 颜色名或 3 位十六进制的历史手写文档会被载入校验拒绝。
 - document 与 snapshot 同时存在时，一致性比较针对核心几何模型（点/图形/条件）；颜色、`marks`、`extraAngles`、`settings`、`view` 等展示性字段不参与不一致判定。
 - `marks` / `extraAngles` 的重复 key 不会在校验阶段拒绝，载入时按 `Set`/`Map` 语义去重或后者覆盖；shape 条件 `meta` 仅校验渲染真正消费的字段，未知扩展字段保留但忽略。
+- 字符与坐标精度边界：应用内精确输入（分数、根式、π、和式）的数值坐标按 12 位小数存储并保留 `exactX/exactY` 显示文本；函数交点的有限近似值由 F1.1 精确数转换得到。创建交点几何点时的 `exactX/exactY` 仅作为精确显示信息，普通几何内核按有限近似坐标存储，不保留精确代数坐标；坐标超出 `|x|、|y| ≤ 1e9` 会被拒绝。
+- 函数模块边界：函数定义、函数图像、交点缓存与创建来源记录均为当前页面临时会话，不写入几何文档/历史/自动保存/项目文件；刷新或切换项目会丢失（仅已确认创建的普通固定点进入项目）。交点创建仅支持离散交点（相交/相切），重合函数无候选；交点确定后创建的是固定点，不随函数定义变化自动移动或删除。
+- 交点重复与风险提示边界：精确重复按浮点坐标严格相等或“可信精确显示值的代数规范化 + 12 位存储舍入相容误差”判重；无法可靠规范化（如含 π、部分超大平方因子根式）时仅按近似风险提示，不禁止创建；近似风险采用约 7px 屏幕距离阈值，随视口缩放变化。
+- 已知来源标识边界：创建来源记录仅存在于当前面板会话；若在创建交点后删除/替换点，再经多步历史回退到最初创建该点的快照，恢复出的点可能显示为“与已有点重合”而非“已创建”（仅来源文案差异，不影响几何、重复阻止或历史）。
 - 浏览器 E2E 依赖 Windows + Microsoft Edge，尚无跨平台 CI；自动保存依赖 `localStorage`，浏览器禁用存储时无法持久化；导出 Python 程序需要本机 Python + Matplotlib 才能运行。
 - 其余已知限制与历史兼容说明见 [`DELIVERY.md`](DELIVERY.md) 第 3、8 节与 [`TESTING.md`](TESTING.md)。
 
@@ -187,17 +202,18 @@ sha256sum release/nl2geometry-v2.1.1.zip
 │   ├── nl/                    # 实验性自然语言解析与 Action 转换
 │   ├── guide/                 # 引导式构造操作
 │   ├── toolbox/               # 可视化工具箱（14 工具、授权绑定、预检分类）
+│   ├── functions/             # F1.1/F1.2 函数核心、求解器、SVG 渲染与函数面板
 │   ├── intelligence/          # 推荐与诊断规则
 │   ├── codegen/               # Python 绘图程序生成
 │   ├── doc/                   # HTML 讲义生成
 │   ├── practice/              # 练习模式
 │   ├── history/               # 历史快照与撤销/重做
 │   └── storage/               # 自动保存与本地下载
-├── tests/                     # 单元/集成/E2E 测试与测试脚本（18 单元套件 + E2E + DSL 等）
+├── tests/                     # 单元/集成/E2E/函数面板测试与测试脚本（23 单元套件 + E2E + DSL + 函数面板 E2E 等）
 ├── tools/
 │   ├── package-release.js     # 可复现发布包生成脚本
 │   └── verify-package.js      # 发布包与源码完整性校验脚本
-├── DELIVERY.md                # v2.1.1 交付说明与已知限制
+├── DELIVERY.md                # v2.1.2 交付说明与已知限制
 ├── TESTING.md                 # 测试环境、命令与结果说明
 ├── LICENSE                    # MIT License
 ├── package.json               # 脚本与 Node 版本要求（>=20）
@@ -208,7 +224,7 @@ sha256sum release/nl2geometry-v2.1.1.zip
 └── release/                   # 本地生成的发布 ZIP 与校验和（不入库）
 ```
 
-> 说明：`release/` 目录被 `.gitignore` 忽略，不在版本库中；`js/toolbox/toolbox.js` 是 v2.1.0 新增的核心模块，v2.1.1 未改动源码。
+> 说明：`release/` 目录被 `.gitignore` 忽略，不在版本库中；`js/toolbox/toolbox.js` 是 v2.1.0 新增模块；`js/functions/` 四个文件为 v2.1.2 新增的 F1.1/F1.2 函数模块。
 
 ## 界面截图
 

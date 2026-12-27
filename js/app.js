@@ -9,6 +9,8 @@
   const EXACT = window.GeoExact;
   const HISTORY = window.GeoHistory;
   const STORAGE = window.GeoStorage;
+  const FN_RENDER = window.GeoFunctionRender || null;
+  const FN_PANEL = window.GeoFunctionPanel || null;
   if (!UI_META || !PRESET_DATA || !EXACT || !HISTORY || !STORAGE) {
     throw new Error('app 依赖模块未加载：GeoUiMeta / GeoPresets / GeoExact / GeoHistory / GeoStorage');
   }
@@ -61,6 +63,16 @@
   let clearArmed = false;
   let clearTimer = null;
   let validationTimer = null;
+  // 函数图像会话只存在于内存：不进入 state、GeometryDocument、撤销历史或自动保存
+  let functionSession = null;
+  let functionPanel = null;
+  try {
+    if (FN_PANEL && FN_RENDER && typeof FN_PANEL.createSession === 'function') {
+      functionSession = FN_PANEL.createSession();
+    }
+  } catch (err) {
+    functionSession = null;
+  }
   // 本批次是否已获授权改写已有点（fixed/free）的定义；由 executeActions 按 options.allowRedefine 设置
   let allowRedefineInBatch = false;
   // 批次开始时的点快照：判断“批次前已存在 / 批次内新建 / ensure 引用”的唯一依据
@@ -1263,6 +1275,216 @@
       x: (sx - W / 2) / state.view.scale + state.view.cx,
       y: state.view.cy - (sy - H / 2) / state.view.scale
     };
+  }
+
+  /* ============================ 函数图像（独立临时图层） ============================ */
+
+  // 视口范围复用 toMath 得到，坐标转换直接透传 toScreenX/toScreenY，不复制公式
+  function functionLayerContext() {
+    return {
+      width: W,
+      height: H,
+      xMin: toMath(0, 0).x,
+      xMax: toMath(W, 0).x,
+      toScreenX: toScreenX,
+      toScreenY: toScreenY
+    };
+  }
+
+  function hasVisibleFunctions() {
+    return !!(functionSession && FN_PANEL && typeof functionSession.hasVisible === 'function' && functionSession.hasVisible());
+  }
+
+  function drawFunctionLayer() {
+    if (!functionSession || !FN_PANEL || !FN_RENDER) return '';
+    if (!hasVisibleFunctions()) return '';
+    try {
+      const ctx = functionLayerContext();
+      const selectedKey = functionPanel && typeof functionPanel.getSelectedCandidateKey === 'function'
+        ? functionPanel.getSelectedCandidateKey()
+        : (typeof functionSession.getSelectedIntersectionKey === 'function'
+          ? functionSession.getSelectedIntersectionKey()
+          : null);
+      if (typeof FN_PANEL.renderInteractiveLayer === 'function') {
+        return FN_PANEL.renderInteractiveLayer(functionSession, ctx, FN_RENDER, {
+          selectedKey: selectedKey,
+          existingPoints: functionExistingPoints()
+        });
+      }
+      return FN_PANEL.renderLayer(functionSession, ctx, FN_RENDER);
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function functionExistingPoints() {
+    const pos = computePositions();
+    const out = [];
+    for (const [name, v] of pos) {
+      if (!v || !Number.isFinite(v.x) || !Number.isFinite(v.y)) continue;
+      const p = state.points.get(name);
+      const item = { name: name, type: p && p.type ? p.type : 'point', x: v.x, y: v.y };
+      if (p && typeof p.exactX === 'string' && p.exactX) item.exactX = p.exactX;
+      if (p && typeof p.exactY === 'string' && p.exactY) item.exactY = p.exactY;
+      out.push(item);
+    }
+    return out;
+  }
+
+  let functionEditBeforeSnapshot = null;
+
+  function syncFunctionPanelIntersections() {
+    const beforeSnapshot = functionEditBeforeSnapshot;
+    functionEditBeforeSnapshot = null;
+    if (!functionPanel || typeof functionPanel.refreshIntersections !== 'function') return;
+    try {
+      const options = beforeSnapshot && Array.isArray(beforeSnapshot.points)
+        ? { beforePoints: beforeSnapshot.points }
+        : undefined;
+      functionPanel.refreshIntersections(options);
+    } catch (err) { /* ignore */ }
+  }
+
+  function selectFunctionIntersection(key) {
+    if (!functionSession || typeof key !== 'string' || !key) {
+      return { ok: false, error: { code: 'INVALID_KEY', message: '无效交点' } };
+    }
+    if (functionPanel && typeof functionPanel.selectCandidate === 'function') {
+      return functionPanel.selectCandidate(key);
+    }
+    const res = functionSession.selectIntersection(key);
+    if (res.ok) render();
+    return res;
+  }
+
+  // 仅通过标准 createPoint Action 创建几何点；在此之前的所有检查都只读，不写入 state
+  function confirmFunctionPointCreation(preview) {
+    if (!functionSession || !FN_PANEL) {
+      return { ok: false, error: { code: 'INTERNAL_INVARIANT', message: '函数模块未加载' } };
+    }
+    if (!preview || typeof preview !== 'object' || typeof preview.key !== 'string' || !preview.key) {
+      return { ok: false, error: { code: 'INVALID_PREVIEW', message: '缺少有效的创建预览' } };
+    }
+    const candidate = functionSession.getIntersectionCandidate(preview.key);
+    if (!candidate) {
+      return { ok: false, error: { code: 'INTERSECTION_GONE', message: '交点已不存在（函数定义或显隐已变化），请重新选择' } };
+    }
+    if (typeof FN_PANEL.buildPointPreview !== 'function') {
+      return { ok: false, error: { code: 'INTERNAL_INVARIANT', message: '创建预览校验接口未加载' } };
+    }
+    const freshCheck = FN_PANEL.buildPointPreview(candidate, {
+      points: functionExistingPoints(),
+      suggestedName: preview.name,
+      scale: state.view.scale
+    });
+    if (!freshCheck.ok) return freshCheck;
+    const fresh = freshCheck.preview;
+    if (fresh.x !== preview.x || fresh.y !== preview.y ||
+      fresh.exactXText !== preview.exactXText || fresh.exactYText !== preview.exactYText) {
+      return { ok: false, error: { code: 'INTERSECTION_CHANGED', message: '函数定义已变化，交点坐标已改变，请重新生成预览' } };
+    }
+    if (fresh.name !== preview.name) {
+      return { ok: false, error: { code: 'NAME_CHANGED', message: '可用点名已变化，请重新生成预览' } };
+    }
+    // 预览打开后若出现用户尚未看到的新近似重合风险，不得直接创建：返回最新预览要求再次确认
+    const shownNear = new Set((Array.isArray(preview.nearPoints) ? preview.nearPoints : []).map((item) => item.name));
+    const freshNear = Array.isArray(fresh.nearPoints) ? fresh.nearPoints : [];
+    const newRiskNames = freshNear.map((item) => item.name).filter((name) => !shownNear.has(name));
+    if (newRiskNames.length) {
+      return {
+        ok: false,
+        error: {
+          code: 'PREVIEW_RISK_CHANGED',
+          message: '几何已变化并出现新的近似重合风险（已有点 ' + newRiskNames.join('、') + '），预览已刷新，请再次确认后再创建'
+        },
+        preview: fresh
+      };
+    }
+    const actionRes = FN_PANEL.buildCreatePointAction(fresh);
+    if (!actionRes.ok) return actionRes;
+    const res = executeActions([actionRes.action], {
+      label: '创建函数交点 ' + fresh.name,
+      fitOnFirst: false
+    });
+    if (res.errors && res.errors.length) {
+      const first = res.errors[0];
+      return {
+        ok: false,
+        error: { code: 'CREATE_POINT_FAILED', message: first && first.error ? first.error : '创建几何点失败' }
+      };
+    }
+    if (!res.changed) {
+      return { ok: false, error: { code: 'CREATE_POINT_FAILED', message: '创建几何点未生效' } };
+    }
+    const point = state.points.get(fresh.name) || null;
+    return {
+      ok: true,
+      name: fresh.name,
+      point: point ? {
+        name: point.name,
+        type: point.type,
+        x: point.x,
+        y: point.y,
+        exactX: point.exactX,
+        exactY: point.exactY
+      } : null,
+      preview: fresh,
+      warnings: fresh.warnings.slice(),
+      action: actionRes.action,
+      executed: res.executed,
+      changed: res.changed
+    };
+  }
+
+  function onStageFunctionPointerDown(ev) {
+    if (!functionSession || !ev || !ev.target || typeof ev.target.closest !== 'function') return;
+    const hit = ev.target.closest('[data-fn-intersection-key]');
+    if (!hit) return;
+    const keysAttr = (hit.getAttribute && (hit.getAttribute('data-fn-intersection-keys') || hit.getAttribute('data-fn-intersection-key'))) || '';
+    const keys = String(keysAttr).split('|').filter(Boolean);
+    if (!keys.length) return;
+    if (typeof ev.preventDefault === 'function') ev.preventDefault();
+    if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
+    if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+    const selected = functionPanel && typeof functionPanel.getSelectedCandidateKey === 'function'
+      ? functionPanel.getSelectedCandidateKey()
+      : (typeof functionSession.getSelectedIntersectionKey === 'function'
+        ? functionSession.getSelectedIntersectionKey()
+        : null);
+    let nextKey = keys[0];
+    const idx = keys.indexOf(selected);
+    if (idx >= 0 && keys.length > 1) nextKey = keys[(idx + 1) % keys.length];
+    selectFunctionIntersection(nextKey);
+  }
+
+  function initFunctionPanel() {
+    if (!functionSession || !FN_PANEL || functionPanel) return null;
+    try {
+      functionPanel = FN_PANEL.mount({
+        session: functionSession,
+        getPointContext: function () {
+          return { points: functionExistingPoints(), suggestedName: nextPointName(), scale: state.view.scale };
+        },
+        onCreatePoint: function (preview) {
+          return confirmFunctionPointCreation(preview);
+        },
+        onChange: function () {
+          render();
+        }
+      });
+    } catch (err) {
+      functionPanel = null;
+    }
+    return functionPanel;
+  }
+
+  function resetFunctionSession() {
+    if (functionSession) {
+      try { functionSession.clear(); } catch (err) { /* ignore */ }
+    }
+    if (functionPanel && typeof functionPanel.reset === 'function') {
+      try { functionPanel.reset(); } catch (err) { /* ignore */ }
+    }
   }
 
   /* ============================ 点的坐标求解 ============================ */
@@ -3328,6 +3550,7 @@
     const pos = computePositions();
     let out = '';
     if (state.settings.axes) out += drawAxes(pos);
+    out += drawFunctionLayer();
     out += drawShapes(pos);
     out += drawConditionMarks(pos);
     out += drawAngles(pos);
@@ -3338,7 +3561,7 @@
     out += drawCreatePreview(pos);
     out += drawToolboxPreview(pos);
     els.stage.innerHTML = out;
-    els.emptyHint.classList.toggle('hidden', state.points.size > 0);
+    els.emptyHint.classList.toggle('hidden', state.points.size > 0 || hasVisibleFunctions());
     updateInfoCard();
   }
 
@@ -3584,6 +3807,12 @@
   }
 
   function findNearestPoint(sx, sy, pos) {
+    // 命中半径与可拖动点优先级（像素）：动点与定点重合或几乎重合时优先选动点，
+    // 否则按最近距离命中。若采用“动点无条件优先”，距光标 10px 的动点会抢走正下方的定点；
+    // 这里用等效距离扣减（仅 2px 权重）实现优先级，既修复重合时无法拖动动点，
+    // 又保留定点在明显更近时仍可被选中的能力。
+    const POINT_HIT_RADIUS = 14;
+    const DRAGGABLE_PRIORITY = 2;
     let best = null;
     for (const name of state.points.keys()) {
       if (!replayPointVisible(name)) continue;
@@ -3591,9 +3820,14 @@
       if (!v) continue;
       const s = screen(v);
       const d = Math.hypot(sx - s.x, sy - s.y);
-      if (d <= 14 && (!best || d < best.d)) best = { name, d, s };
+      if (d > POINT_HIT_RADIUS) continue;
+      const movable = isDraggablePoint(state.points.get(name));
+      const score = d - (movable ? DRAGGABLE_PRIORITY : 0);
+      if (!best || score < best.score || (score === best.score && movable && !best.movable)) {
+        best = { name, d, s, score, movable };
+      }
     }
-    return best;
+    return best ? { name: best.name, d: best.d, s: best.s } : null;
   }
 
   function hitEdge(sx, sy, pos) {
@@ -4243,6 +4477,7 @@
     state.selection = null;
     state.hoverVertex = null;
     state.guidePick = null;
+    resetFunctionSession();
   }
 
   function resetClearButton() {
@@ -4919,30 +5154,27 @@
       toast('已清除全部标注');
     });
 
-    els.presets.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-preset]');
-      if (!btn) return;
-      loadPreset(btn.dataset.preset);
-    });
+    if (els.clearAll) {
+      els.clearAll.addEventListener('click', () => {
+        if (!clearArmed) {
+          clearArmed = true;
+          els.clearAll.textContent = '再次点击确认清空';
+          els.clearAll.classList.add('confirm');
+          clearTimer = setTimeout(() => {
+            clearArmed = false;
+            els.clearAll.textContent = '清空画布';
+            els.clearAll.classList.remove('confirm');
+          }, 2800);
+          return;
+        }
+        clearTimeout(clearTimer);
+        clearArmed = false;
+        els.clearAll.textContent = '清空画布';
+        els.clearAll.classList.remove('confirm');
+        clearAll();
+      });
+    }
 
-    els.clearAll.addEventListener('click', () => {
-      if (!clearArmed) {
-        clearArmed = true;
-        els.clearAll.textContent = '再次点击确认清空';
-        els.clearAll.classList.add('confirm');
-        clearTimer = setTimeout(() => {
-          clearArmed = false;
-          els.clearAll.textContent = '清空画布';
-          els.clearAll.classList.remove('confirm');
-        }, 2800);
-        return;
-      }
-      clearTimeout(clearTimer);
-      clearArmed = false;
-      els.clearAll.textContent = '清空画布';
-      els.clearAll.classList.remove('confirm');
-      clearAll();
-    });
     els.zoomIn.addEventListener('click', () => zoomBy(1.25));
     els.zoomOut.addEventListener('click', () => zoomBy(0.8));
     els.fitView.addEventListener('click', () => fitView(true));
@@ -4957,6 +5189,7 @@
     els.createCancel.addEventListener('click', cancelCreateMode);
 
     els.stage.addEventListener('pointerdown', onPointerDown);
+    els.stage.addEventListener('pointerdown', onStageFunctionPointerDown, true);
     els.stage.addEventListener('pointermove', onPointerMove);
     els.stage.addEventListener('pointerup', onPointerUp);
     els.stage.addEventListener('pointercancel', onPointerUp);
@@ -5262,6 +5495,7 @@
     syncViewInputs();
     validateGeometry();
     refresh();
+    syncFunctionPanelIntersections();
     renderQuickForm();
     renderHistory();
     updateToolbar();
@@ -7307,6 +7541,9 @@
         if (options.recordHistory !== false) pushHistory(options.label || '构造操作', after);
         validateGeometry();
         refresh();
+        // 传入编辑前快照：用于区分“撤销/重做恢复点身份”与“新编辑中同名同坐标手工重建”
+        functionEditBeforeSnapshot = before;
+        syncFunctionPanelIntersections();
         if (!hadPoints && state.points.size > 0 && options.fitOnFirst !== false) fitView(false);
         scheduleAux();
         scheduleAutosave();
@@ -7764,6 +8001,7 @@
       refresh();
       initHistory();
       fitView(false);
+      resetFunctionSession();
       scheduleAutosave();
       render();
       toast('项目已打开');
@@ -9040,9 +9278,6 @@
 
   function renderGuideSession() {
     if (!els.guideSession) return;
-    document.querySelectorAll('[data-tool]').forEach((btn) => {
-      btn.classList.toggle('active', !!guideSession && btn.dataset.tool === 'guide:' + guideSession.operation);
-    });
     if (!guideSession) {
       els.guideSession.classList.add('hidden');
       els.guideSession.innerHTML = '';
@@ -9289,40 +9524,6 @@
   }
 
   function bindShellEvents() {
-    document.querySelectorAll('[data-tool]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const tool = btn.dataset.tool;
-        if (tool === 'select') {
-          cancelCreateMode();
-          if (toolboxSession) dropToolboxSession();
-          state.guidePick = null;
-          guideSession = null;
-          els.stage.style.cursor = 'grab';
-          renderGuideSession();
-          toast('已切换到选择模式');
-          return;
-        }
-        const opId = tool.replace(/^guide:/, '');
-        if (state.create.mode) cancelCreateMode();
-        switchDock('input');
-        switchMode('guide');
-        startGuide(opId);
-      });
-    });
-    if (els.presetSearch) {
-      els.presetSearch.addEventListener('input', () => {
-        presetQuery = els.presetSearch.value || '';
-        renderPresets();
-      });
-    }
-    if (els.presetCats) {
-      els.presetCats.addEventListener('click', (e) => {
-        const btn = e.target.closest('[data-preset-cat]');
-        if (!btn) return;
-        presetCategory = btn.dataset.presetCat;
-        renderPresets();
-      });
-    }
     document.querySelectorAll('#dockTabs [data-dock]').forEach((btn) => {
       btn.addEventListener('click', () => switchDock(btn.dataset.dock));
     });
@@ -10045,12 +10246,10 @@
     bindEvents();
     bindToolboxEvents();
     bindShellEvents();
+    initFunctionPanel();
     syncControls();
     resizeStage();
-    renderPresets();
     renderReplayPanel();
-    renderPracticeTasks();
-    renderPracticePanel();
 
     const restored = restoreAutosave();
     if (!restored) {
@@ -10189,7 +10388,60 @@
         if (typeof fn === 'function') changeListeners.push(fn);
       },
       clearAll,
-      applyPreset: loadPreset
+      applyPreset: loadPreset,
+      functions: {
+        stats: () => (functionSession ? functionSession.getStats() : null),
+        list: () => (functionSession
+          ? functionSession.getEntries().map((entry) => ({
+            id: entry.id,
+            source: entry.source,
+            kind: entry.kind,
+            color: entry.color,
+            visible: entry.visible
+          }))
+          : []),
+        candidates: () => (functionSession
+          ? functionSession.getIntersectionCandidates().map((c) => ({
+            key: c.key,
+            pairLabel: c.pairLabel,
+            sources: c.sources.slice(),
+            i: c.i,
+            j: c.j,
+            pointIndex: c.pointIndex,
+            x: c.x,
+            y: c.y,
+            approxX: c.approxX,
+            approxY: c.approxY,
+            displayX: c.displayX,
+            displayY: c.displayY,
+            kind: c.kind,
+            specOk: !!c.spec
+          }))
+          : []),
+        selectedKey: () => (functionSession ? functionSession.getSelectedIntersectionKey() : null),
+        preview: () => {
+          if (!functionPanel || typeof functionPanel.getPreviewState !== 'function') return null;
+          const stateObj = functionPanel.getPreviewState();
+          if (!stateObj) return null;
+          if (!stateObj.ok) {
+            return { ok: false, key: stateObj.key || null, error: stateObj.error || null };
+          }
+          const p = stateObj.preview;
+          return {
+            ok: true,
+            key: p.key,
+            name: p.name,
+            x: p.x,
+            y: p.y,
+            exactXText: p.exactXText,
+            exactYText: p.exactYText,
+            displayText: p.displayText,
+            approxText: p.approxText,
+            warnings: p.warnings.slice(),
+            disclaimer: p.disclaimer
+          };
+        }
+      }
     };
 
     window.__geo = {
@@ -10213,7 +10465,10 @@
       uiMeta: window.GeoUiMeta,
       history: window.GeoHistory,
       storage: window.GeoStorage,
-      validation: () => validationState
+      validation: () => validationState,
+      functions: functionSession,
+      functionPanel: functionPanel,
+      functionRender: FN_RENDER
     };
   }
 

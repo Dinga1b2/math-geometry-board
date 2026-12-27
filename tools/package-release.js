@@ -25,8 +25,18 @@ const ROOT = path.resolve(__dirname, '..');
 const VERSION = require(path.join(ROOT, 'package.json')).version;
 const OUT_DIR = path.join(ROOT, 'release');
 const OUT_FILE = path.join(OUT_DIR, 'nl2geometry-' + 'v' + VERSION + '.zip');
-const EXCLUDE_DIRS = new Set(['node_modules', '.git', 'release', '.venv', '__pycache__', '.tmp', 'coverage']);
+const EXCLUDE_DIRS = new Set([
+  'node_modules', '.git', 'release', '.venv', 'venv', '__pycache__',
+  '.tmp', 'coverage', '.mplconfig', '.cache', '.idea', '.vscode', '__MACOSX'
+]);
 const EXCLUDE_FILES = new Set(['Thumbs.db', '.DS_Store']);
+/* 临时/调试产物扩展名：不入发布包（使用 --allow-dirty 本地验证时也保持包内容干净） */
+const EXCLUDE_FILE_PATTERNS = [/\.log$/i, /\.pyc$/i, /\.tmp$/i, /\.swp$/i, /\.swo$/i, /\.zip$/i, /^~\$/];
+
+function isExcludedFileName(name) {
+  if (EXCLUDE_FILES.has(name)) return true;
+  return EXCLUDE_FILE_PATTERNS.some((re) => re.test(name));
+}
 
 const CRC_TABLE = (() => {
   const table = new Int32Array(256);
@@ -87,7 +97,7 @@ function collect() {
       if (entry.isDirectory()) {
         if (EXCLUDE_DIRS.has(entry.name)) continue;
         walk(full);
-      } else if (!EXCLUDE_FILES.has(entry.name)) {
+      } else if (!isExcludedFileName(entry.name)) {
         files.push({ full, rel });
       }
     }

@@ -75,7 +75,23 @@ function assert(cond, message) {
       initialValidationPanel);
     check('初始示例已载入', await page.evaluate(() => window.__geo.state.points.size === 4));
     check('自然语言默认不清空画布', !(await page.locator('#nlClear').isChecked()));
-    check('底部五个工作区标签存在', (await page.locator('#dockTabs [data-dock]').count()) === 5);
+    const dockTabIds = await page.evaluate(() =>
+      [...document.querySelectorAll('#dockTabs [data-dock]')].map((btn) => btn.dataset.dock));
+    check('底部四个工作区标签存在且已移除练习入口',
+      JSON.stringify(dockTabIds) === JSON.stringify(['input', 'code', 'history', 'replay']),
+      JSON.stringify(dockTabIds));
+    const removedUi = await page.evaluate(() => ({
+      toolsCard: !!document.querySelector('.tools-card'),
+      toolButtons: document.querySelectorAll('[data-tool]').length,
+      presets: !!document.getElementById('presets'),
+      presetCard: [...document.querySelectorAll('.card-title')].some((el) => /示例与画布/.test(el.textContent)),
+      practiceTab: document.querySelectorAll('#dockTabs [data-dock="practice"]').length,
+      practicePanel: document.querySelectorAll('[data-dock-panel="practice"]').length
+    }));
+    check('已删除构造工具卡、示例与画布、练习标签与面板',
+      Object.values(removedUi).every((v) => v === false || v === 0),
+      JSON.stringify(removedUi));
+    check('清空画布按钮保留且可见', await page.locator('#clearAll').isVisible());
     check('右侧属性面板存在', await page.locator('#inspector').isVisible());
 
     const conflictValidation = await page.evaluate(() => {
@@ -148,6 +164,37 @@ function assert(cond, message) {
       transactValidation.clearRefreshed &&
       /构造有效|待验证/.test(transactValidation.clearPanel),
       JSON.stringify(transactValidation));
+
+    /* ---------- 清空画布按钮：二次确认后清空 ---------- */
+    await page.evaluate(() => {
+      window.GeoApp.newProject();
+      window.GeoApp.applyPreset('median');
+    });
+    await page.waitForTimeout(200);
+    const clearPointsBefore = await page.evaluate(() => window.GeoApp.state.points.size);
+    await page.locator('#clearAll').click();
+    await page.waitForTimeout(120);
+    const clearArmedState = await page.evaluate(() => ({
+      text: document.getElementById('clearAll').textContent,
+      confirm: document.getElementById('clearAll').classList.contains('confirm'),
+      points: window.GeoApp.state.points.size
+    }));
+    check('清空画布首次点击进入确认态且不清空',
+      clearPointsBefore > 0 && clearArmedState.text === '再次点击确认清空' &&
+      clearArmedState.confirm && clearArmedState.points === clearPointsBefore,
+      JSON.stringify({ before: clearPointsBefore, armed: clearArmedState }));
+    await page.locator('#clearAll').click();
+    await page.waitForTimeout(220);
+    const clearDone = await page.evaluate(() => ({
+      text: document.getElementById('clearAll').textContent,
+      confirm: document.getElementById('clearAll').classList.contains('confirm'),
+      points: window.GeoApp.state.points.size,
+      shapes: window.GeoApp.state.shapes.length
+    }));
+    check('清空画布再次点击确认后清空画布并复位按钮',
+      clearDone.text === '清空画布' && !clearDone.confirm &&
+      clearDone.points === 0 && clearDone.shapes === 0,
+      JSON.stringify(clearDone));
 
     /* ---------- 添加 / 删除约束后的验证 ---------- */
     const constraintValidation = await page.evaluate(() => {
@@ -645,6 +692,14 @@ function assert(cond, message) {
       await page.waitForTimeout(280);
     }
 
+    async function cancelToolboxIfOpen() {
+      await page.evaluate(() => {
+        const btn = document.querySelector('#toolboxPanel [data-toolbox-action="cancel"]');
+        if (btn) btn.click();
+      });
+      await page.waitForTimeout(80);
+    }
+
     await page.evaluate(() => {
       const api = window.GeoApp;
       api.newProject();
@@ -717,6 +772,75 @@ function assert(cond, message) {
     check('拖动过程中不执行完整验证，松手后统一验证',
       dragCalcMid === dragCalcBefore && dragCalcAfter > dragCalcBefore,
       JSON.stringify({ before: dragCalcBefore, mid: dragCalcMid, after: dragCalcAfter }));
+
+    /* ---------- 定点与动点重合时优先命中并拖动动点 ---------- */
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.state.settings.snap = false;
+      api.state.settings.snapInt = false;
+      api.state.settings.angleSnap = false;
+      api.executeText('点 A (0,0)\n动点 P (0,0)', {});
+    });
+    await page.waitForTimeout(220);
+    const overlapScale = await page.evaluate(() => window.GeoApp.state.view.scale);
+    await dragPointBy('A', 1.5 * overlapScale, -1.0 * overlapScale);
+    const overlapFixedFirst = await page.evaluate(() => ({
+      A: window.GeoApp.getPositions().A,
+      P: window.GeoApp.getPositions().P,
+      aType: window.GeoApp.state.points.get('A').type,
+      pType: window.GeoApp.state.points.get('P').type,
+      selection: window.GeoApp.state.selection
+    }));
+    check('定点先建且与动点重合时，拖动优先移动动点而定点不动',
+      overlapFixedFirst.aType === 'fixed' && overlapFixedFirst.pType === 'free' &&
+      Math.abs(overlapFixedFirst.A.x) < 1e-6 && Math.abs(overlapFixedFirst.A.y) < 1e-6 &&
+      Math.abs(overlapFixedFirst.P.x - 1.5) < 1e-3 && Math.abs(overlapFixedFirst.P.y - 1.0) < 1e-3 &&
+      overlapFixedFirst.selection && overlapFixedFirst.selection.kind === 'point' &&
+      overlapFixedFirst.selection.name === 'P',
+      JSON.stringify(overlapFixedFirst));
+
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.state.settings.snap = false;
+      api.state.settings.snapInt = false;
+      api.state.settings.angleSnap = false;
+      api.executeText('动点 P (0,0)\n点 A (0,0)', {});
+    });
+    await page.waitForTimeout(220);
+    const overlapScale2 = await page.evaluate(() => window.GeoApp.state.view.scale);
+    await dragPointBy('A', -1.0 * overlapScale2, 0.5 * overlapScale2);
+    const overlapMovableFirst = await page.evaluate(() => ({
+      A: window.GeoApp.getPositions().A,
+      P: window.GeoApp.getPositions().P,
+      selection: window.GeoApp.state.selection
+    }));
+    check('动点先建且与定点重合时，拖动仍优先移动动点',
+      Math.abs(overlapMovableFirst.A.x) < 1e-6 && Math.abs(overlapMovableFirst.A.y) < 1e-6 &&
+      Math.abs(overlapMovableFirst.P.x + 1.0) < 1e-3 && Math.abs(overlapMovableFirst.P.y + 0.5) < 1e-3 &&
+      overlapMovableFirst.selection && overlapMovableFirst.selection.name === 'P',
+      JSON.stringify(overlapMovableFirst));
+
+    // 优先级仅用于重合/近似重合场景：定点明显更近时仍应选中定点
+    await page.evaluate(() => {
+      const api = window.GeoApp;
+      api.newProject();
+      api.executeText('点 A (0,0)\n动点 P (0.1,0)', {});
+    });
+    await page.waitForTimeout(220);
+    const nearFixed = await pointScreen('A');
+    await page.mouse.click(nearFixed.x, nearFixed.y);
+    await page.waitForTimeout(160);
+    const nearFixedSelect = await page.evaluate(() => ({
+      selection: window.GeoApp.state.selection,
+      P: window.GeoApp.getPositions().P
+    }));
+    check('定点与动点不重合且定点更近时仍选中定点',
+      nearFixedSelect.selection && nearFixedSelect.selection.kind === 'point' &&
+      nearFixedSelect.selection.name === 'A' &&
+      Math.abs(nearFixedSelect.P.x - 0.1) < 1e-6,
+      JSON.stringify(nearFixedSelect));
 
     await page.evaluate(() => {
       const api = window.GeoApp;
@@ -1745,7 +1869,9 @@ function assert(cond, message) {
     await page.mouse.click(p2pA.x, p2pA.y);
     await page.waitForTimeout(100);
     const p2BeforeGuide = await page.evaluate(() => document.querySelectorAll('#stage .toolbox-preview-layer circle').length);
-    await page.locator('[data-tool="guide:midpoint"]').click();
+    await page.locator('[data-dock="input"]').click();
+    await page.locator('[data-mode="guide"]').click();
+    await page.locator('[data-guide-op="midpoint"]').click();
     await page.waitForTimeout(180);
     const p2AfterGuide = await page.evaluate(() => ({
       session: window.GeoApp.toolboxState(),
@@ -1759,29 +1885,6 @@ function assert(cond, message) {
       p2BeforeGuide === 1 && p2AfterGuide.session.session === null && p2AfterGuide.hidden &&
       p2AfterGuide.overlay === 0 && p2AfterGuide.overlayCircles === 0 && p2AfterGuide.guideVisible,
       JSON.stringify({ before: p2BeforeGuide, after: p2AfterGuide }));
-
-    // 切换到选择模式
-    await p2SetupAB('点 A (-2,0)\n点 B (2,0)');
-    await page.locator('#toolboxCats [data-toolbox-tool="segment"]').click();
-    await page.waitForTimeout(90);
-    const p2sA = await tbPointScreen('A');
-    await page.mouse.click(p2sA.x, p2sA.y);
-    await page.waitForTimeout(100);
-    await page.locator('[data-tool="select"]').click();
-    await page.waitForTimeout(160);
-    const p2AfterSelect = await page.evaluate(() => ({
-      session: window.GeoApp.toolboxState(),
-      hidden: document.getElementById('toolboxPanel').classList.contains('hidden'),
-      overlay: document.querySelectorAll('#stage .toolbox-preview-layer').length,
-      overlayCircles: document.querySelectorAll('#stage .toolbox-preview-layer circle').length,
-      cursor: document.getElementById('stage').style.cursor,
-      points: window.GeoApp.state.points.size
-    }));
-    check('P2-2 切换到选择模式时立即清除画布高亮',
-      p2AfterSelect.session.session === null && p2AfterSelect.hidden &&
-      p2AfterSelect.overlay === 0 && p2AfterSelect.overlayCircles === 0 &&
-      p2AfterSelect.cursor === 'grab' && p2AfterSelect.points === 2,
-      JSON.stringify(p2AfterSelect));
 
     // 取消工具
     await p2SetupAB('点 A (-2,0)\n点 B (2,0)');
@@ -2449,10 +2552,10 @@ function assert(cond, message) {
       JSON.stringify({ bars: p11C6Bars, snap: p11C6After, base: p11C6Snap }));
     await page.evaluate(() => { delete window.__p11OldBtn; });
     await page.evaluate(() => window.GeoApp.newProject());
-    await page.locator('[data-tool="select"]').click();
+    await cancelToolboxIfOpen();
 
     await page.evaluate(() => window.GeoApp.newProject());
-    await page.locator('[data-tool="select"]').click();
+    await cancelToolboxIfOpen();
 
     /* ---------- P2-1（去重）预览流水线：单次构建/预演、确认复用缓存、异常稳定 ---------- */
     // 只读计数包装：GeoValidator.validateDocument 与 ActionEngine.execute；构建/预演次数来自 toolboxDiagnostics
@@ -3365,7 +3468,7 @@ function assert(cond, message) {
     await page.waitForTimeout(80);
 
     await page.evaluate(() => window.GeoApp.newProject());
-    await page.locator('[data-tool="select"]').click();
+    await cancelToolboxIfOpen();
 
     await page.evaluate(() => window.GeoApp.newProject());
     await page.locator('[data-dock="input"]').click();
@@ -4347,29 +4450,7 @@ function assert(cond, message) {
     check('讲义交互无脚本错误', liveErrors.length === 0, liveErrors.join(' | '));
     await livePage.close();
 
-    /* ---------- 第七阶段：示例搜索与步骤回放 ---------- */
-    await page.evaluate(() => window.GeoApp.newProject());
-    await page.waitForTimeout(150);
-    const presetUi = await page.evaluate(() => ({
-      total: document.querySelectorAll('#presets [data-preset]').length,
-      cats: document.querySelectorAll('#presetCats [data-preset-cat]').length
-    }));
-    check('示例库按分类渲染', presetUi.total === 12 && presetUi.cats === 6, JSON.stringify(presetUi));
-    await page.locator('[data-preset-cat="triangle"]').click();
-    await page.waitForTimeout(150);
-    check('示例分类筛选', (await page.locator('#presets [data-preset]').count()) === 4);
-    await page.locator('[data-preset-cat="all"]').click();
-    await page.locator('#presetSearch').fill('垂径');
-    await page.waitForTimeout(150);
-    check('示例搜索命中',
-      (await page.locator('#presets [data-preset]').count()) === 1 &&
-      (await page.locator('[data-preset="chord"]').count()) === 1);
-    await page.locator('#presetSearch').fill('完全不存在');
-    await page.waitForTimeout(150);
-    check('示例搜索空状态', await page.locator('#presetEmpty').isVisible());
-    await page.locator('#presetSearch').fill('');
-    await page.waitForTimeout(150);
-
+    /* ---------- 第七阶段：步骤回放 ---------- */
     await page.evaluate(() => {
       const api = window.GeoApp;
       api.newProject();
@@ -4421,49 +4502,6 @@ function assert(cond, message) {
     check('退出回放恢复完整画面', await page.evaluate(() =>
       !window.GeoApp.state.replay && !window.GeoApp.replay.state() &&
       document.querySelectorAll('#stage .replay-focus').length === 0));
-    await page.locator('[data-dock="input"]').click();
-    await page.waitForTimeout(150);
-
-    /* ---------- 第八阶段：练习模式 ---------- */
-    await page.locator('[data-dock="practice"]').click();
-    await page.waitForTimeout(200);
-    check('练习任务列表完整', (await page.locator('#practiceSelect option').count()) === 5);
-    await page.locator('#practiceSelect').selectOption('midpoint');
-    await page.locator('#practiceStart').click();
-    await page.waitForTimeout(350);
-    const practiceStartInfo = await page.evaluate(() => ({
-      points: [...window.GeoApp.state.points.keys()],
-      practice: window.GeoApp.practice.state()
-    }));
-    check('开始练习只保留已知条件',
-      practiceStartInfo.points.sort().join('') === 'AB' &&
-      practiceStartInfo.practice && practiceStartInfo.practice.taskId === 'midpoint',
-      JSON.stringify(practiceStartInfo));
-    await page.locator('#practiceCheck').click();
-    await page.waitForTimeout(200);
-    const practiceFail = await page.locator('#practiceBody').textContent();
-    check('未完成时检查给出明确提示', /还没有构造出 AB 的中点/.test(practiceFail), practiceFail);
-    await page.evaluate(() => window.GeoApp.executeText('midpoint M AB', { label: '学生构造' }));
-    await page.waitForTimeout(200);
-    await page.locator('#practiceCheck').click();
-    await page.waitForTimeout(200);
-    const practicePass = await page.locator('#practiceBody').textContent();
-    check('完成构造后检查通过', /完成：M 是 AB 的中点/.test(practicePass), practicePass);
-    await page.locator('#practiceAnswer').click();
-    await page.waitForTimeout(300);
-    const revealInfo = await page.evaluate(() => ({
-      practice: window.GeoApp.practice.state(),
-      hasMid: [...window.GeoApp.state.points.values()].some((p) => p.type === 'mid' && p.a === 'A' && p.b === 'B')
-    }));
-    check('显示答案载入标准结果',
-      revealInfo.hasMid && revealInfo.practice && revealInfo.practice.revealed,
-      JSON.stringify(revealInfo));
-    await page.locator('#practiceExit').click();
-    await page.waitForTimeout(150);
-    check('退出练习恢复普通模式', await page.evaluate(() => !window.GeoApp.practice.state()));
-    await page.locator('[data-dock="practice"]').click();
-    await page.waitForTimeout(150);
-    check('练习面板显示任务预览', /作线段的中点/.test(await page.locator('#practiceBody').textContent()));
     await page.locator('[data-dock="input"]').click();
     await page.waitForTimeout(150);
 

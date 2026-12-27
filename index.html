@@ -7,6 +7,25 @@
   <title>NL2Geometry · 二维几何构造</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111827'/%3E%3Cpath d='M7 24 L16 8 L25 24 Z' fill='none' stroke='%23fff' stroke-width='2'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="css/style.css">
+  <style>
+    /* F1.2 独立函数面板（临时图层，仅作用于左侧卡片） */
+    .function-card .fn-note { margin-top: 0; }
+    .function-card .fn-form { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+    .function-card .fn-input { width: 100%; box-sizing: border-box; border: 1px solid #dfe6ee; border-radius: 8px; padding: 6px 8px; font-size: 12px; color: var(--ink); background: #fff; }
+    .function-card .fn-input:focus { outline: 2px solid #c7d2fe; outline-offset: 1px; border-color: var(--accent); }
+    .function-card .fn-form-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .function-card .fn-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+    .function-card .fn-empty { margin: 0; }
+    .function-card .fn-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border: 1px solid var(--line-soft); border-radius: 9px; padding: 6px 8px; background: #fbfdff; }
+    .function-card .fn-item.editing { border-color: var(--accent); background: var(--accent-soft); }
+    .function-card .fn-item.is-hidden .fn-expr { opacity: .45; text-decoration: line-through; }
+    .function-card .fn-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+    .function-card .fn-expr { flex: 1 1 100%; min-width: 0; font-size: 12px; color: var(--ink); overflow-wrap: anywhere; }
+    .function-card .fn-kind { font-size: 10.5px; color: var(--muted); flex: 1 1 auto; }
+    .function-card .fn-actions { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+    .function-card [hidden] { display: none !important; }
+    .function-card .msg .info { color: #475569; }
+  </style>
 </head>
 <body>
 <div class="app">
@@ -54,21 +73,6 @@
       </header>
 
       <div class="panel-body">
-        <section class="card tools-card">
-          <div class="card-title">构造工具</div>
-          <div class="tool-grid">
-            <button type="button" class="tool-btn" data-tool="select" title="选择 / 取消当前工具">选择</button>
-            <button type="button" class="tool-btn" data-tool="guide:point">点</button>
-            <button type="button" class="tool-btn" data-tool="guide:segment">线段</button>
-            <button type="button" class="tool-btn" data-tool="guide:line">直线</button>
-            <button type="button" class="tool-btn" data-tool="guide:ray">射线</button>
-            <button type="button" class="tool-btn" data-tool="guide:triangle">三角形</button>
-            <button type="button" class="tool-btn" data-tool="guide:circle">圆</button>
-            <button type="button" class="tool-btn" data-tool="guide:midpoint">中点</button>
-            <button type="button" class="tool-btn" data-tool="guide:foot">垂足</button>
-          </div>
-        </section>
-
         <section class="card toolbox-card" id="toolboxCard">
           <div class="card-title">可视化工具箱 <span class="tag">点选构造</span></div>
           <div id="toolboxCats" class="toolbox-cats"></div>
@@ -271,15 +275,21 @@
           <p id="markSummary" class="mark-summary"></p>
         </section>
 
-        <section class="card">
-          <div class="card-title">示例与画布 <span class="tag" id="presetCount">0</span></div>
-          <div class="preset-tools">
-            <input id="presetSearch" class="preset-search" type="search" placeholder="搜索示例：中线 · 圆 · 垂径" aria-label="搜索示例" spellcheck="false">
-            <div id="presetCats" class="preset-cats" role="group" aria-label="示例分类"></div>
+        <section class="card function-card" id="functionCard" aria-labelledby="functionCardTitle">
+          <div class="card-title" id="functionCardTitle">函数图像 <span class="tag">临时图层</span></div>
+          <p class="hint fn-note">函数数据暂不持久化：刷新页面或切换项目后会丢失；函数图像与交点标记不写入几何对象、撤销历史或项目文件。</p>
+          <div class="fn-form">
+            <input id="fnInput" class="fn-input" type="text" spellcheck="false" autocomplete="off" placeholder="例：y=x^2、2x+1、x^2; x∈[-2,2]" aria-label="函数表达式">
+            <div class="fn-form-actions">
+              <button id="fnSaveBtn" class="btn primary mini" type="button">添加函数</button>
+              <button id="fnCancelBtn" class="btn mini" type="button" hidden>取消编辑</button>
+            </div>
           </div>
-          <div class="presets" id="presets"></div>
-          <p id="presetEmpty" class="hint hidden">没有匹配的示例，换个关键词或分类试试。</p>
-          <p class="hint">载入示例会替换当前画布，并记入历史。</p>
+          <div id="fnMsg" class="msg" aria-live="polite"></div>
+          <div id="fnList" class="fn-list" aria-live="polite"></div>
+        </section>
+
+        <section class="card canvas-clear-card">
           <button id="clearAll" class="btn danger full" type="button">清空画布</button>
         </section>
       </div>
@@ -329,7 +339,6 @@
             <button type="button" data-dock="code">程序代码</button>
             <button type="button" data-dock="history">构造历史</button>
             <button type="button" data-dock="replay">步骤回放</button>
-            <button type="button" data-dock="practice">练习</button>
           </div>
           <button id="dockToggle" class="dock-toggle" type="button" title="收起 / 展开工作区">▾</button>
         </div>
@@ -397,17 +406,6 @@
               <span id="replayStatus" class="replay-status"></span>
             </div>
             <div id="replayList" class="replay-list"></div>
-          </div>
-
-          <div class="dock-panel hidden" data-dock-panel="practice">
-            <div class="practice-toolbar">
-              <select id="practiceSelect" aria-label="选择练习题目"></select>
-              <button id="practiceStart" class="btn primary mini" type="button">开始练习</button>
-              <button id="practiceCheck" class="btn mini" type="button" disabled>检查答案</button>
-              <button id="practiceAnswer" class="btn mini" type="button" disabled>显示答案</button>
-              <button id="practiceExit" class="btn mini" type="button" disabled>退出练习</button>
-            </div>
-            <div id="practiceBody" class="practice-body"></div>
           </div>
         </div>
       </section>
@@ -483,6 +481,10 @@
 <script src="js/app/exact-number.js"></script>
 <script src="js/history/history.js"></script>
 <script src="js/storage/storage.js"></script>
+<script src="js/functions/function-core.js"></script>
+<script src="js/functions/function-solver.js"></script>
+<script src="js/functions/function-render.js"></script>
+<script src="js/functions/function-panel.js"></script>
 <script src="js/app.js"></script>
 </body>
 </html>

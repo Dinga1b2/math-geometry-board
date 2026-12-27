@@ -60,19 +60,21 @@ npm test
 执行顺序：
 
 1. Python 测试环境检查（`tests/env-check.js`）。
-2. 全部单元测试。
+2. 全部单元测试（23 个套件）。
 3. Python 独立运行诊断。
 4. DSL 原子性集成测试。
-5. 浏览器 E2E。
+5. 浏览器 E2E（`tests/e2e.test.js`）。
+6. 函数面板 E2E（`tests/functions-e2e.js`，交点选择/预览/创建/风险确认/来源身份）。
 
 ## 单独运行
 
 ```bash
 npm run test:env    # 只检查 Python 测试环境
-npm run test:unit   # 单元测试
+npm run test:unit   # 单元测试（23 个套件）
 npm run test:python # Python 语法、运行、Matplotlib 与中文字体诊断
 npm run test:dsl    # DSL 集成测试
-npm run test:e2e    # 浏览器 E2E
+npm run test:e2e    # 浏览器 E2E（既有几何交互）
+npm run test:functions-e2e # 函数面板与交点创建浏览器回归
 ```
 
 ## 失败与跳过
@@ -119,14 +121,19 @@ DSL 集成：missing（开发依赖 playwright-core 未安装）— 修复：在
 - 工具箱 14 工具、预览/确认/取消、沙箱预演、授权绑定与过期回调、缓存隔离与单次预演。
 - 项目载入统一校验与事务式载入（snapshot/document 结构语义、一致性、失败零污染）、
   自动保存卸载落盘、颜色/条件 meta/marks+extraAngles 校验、movePoint patch 校验。
-- 真实浏览器中的创建、拖动、撤销、重做、保存、刷新恢复、导入导出、Python 与讲义导出。
+- F1.1 函数核心与求解器：表达式解析与文法、ExactNumber 精确数、定义域、精确/近似求值、溢出/边界、交点数分类与精确根、结果不变量与序列化。
+- F1.2 函数渲染：自适应采样、定义域开闭端点、视口裁剪、断线、采样上限、极端坐标、交点标记/高亮、SVG 安全。
+- F1.2 函数面板与交点创建：添加/编辑/删除/显隐、交点缓存与 `solverCalls`、交点候选身份与共点去重、选择/预览/取消/确认、精确重复（`√2`、`1/3`、`2√2/3` 等）、7px 近似风险阈值、点名冲突、超安全范围拒绝、待二次确认状态、创建来源与撤销/重做身份、静态接入约束。
+- 真实浏览器中的创建、拖动、撤销、重做、保存、刷新恢复、导入导出、Python 与讲义导出；函数面板真实 UI 交互（交点选择/预览/取消/确认、精确与近似重合、点名冲突、撤销重做、显隐与已创建点独立、预览期间几何变化二次确认、创建来源随删除/撤销重建正确区分）。
 
-## 最近一次完整验证（2026-12-26，v2.1.1 交付准备）
+## 最近一次完整验证（2026-12-27，v2.1.2 F1.2 发布准备）
 
 - Python 环境检查：pass（Python 3.13.2 / matplotlib 3.10.8 / 中文字体可用）。
-- 单元测试：18 个套件全部通过（237 条断言，0 失败）。
+- 单元测试：23 个套件全部通过（528 条断言，0 失败；其中 F1.1 核心 68、求解器 41；F1.2 渲染 54、面板 42、交点 63）。
 - DSL 集成：35 条断言全部通过。
-- 浏览器 E2E：340 条断言全部通过，无控制台/脚本错误。
-- Python 语法检查与独立运行（Agg）：pass。
-- `npm test` 退出码 0。
-- 发布包：`npm run package` 生成 `release/nl2geometry-v2.1.1.zip`（59 个文件，含 `README.md`、`LICENSE`、`DELIVERY.md`），`npm run verify:package` 校验通过（59 个文件与 ZIP 逐文件 SHA-256 一致，`.sha256.txt` 与 ZIP 一致）。
+- 浏览器 E2E：335 条断言全部通过（既有断言未改动），无控制台/脚本错误。
+- 函数面板 E2E：34 项全部通过（`tests/functions-e2e.js`，已接入 `tests/run-all.js` 正式阶段）。
+- Python 语法检查与独立运行（Agg）：pass（共 2 条断言）。
+- 合计断言：934；`npm test` 退出码 0，六阶段汇总全部 pass。
+- 发布包：`node tools/package-release.js --allow-dirty` 生成 `release/nl2geometry-v2.1.2.zip`（69 个文件，含 `js/functions/` 四个模块、相关测试与文档）；`npm run verify:package` 校验通过（69 个文件与 ZIP 逐文件 SHA-256 一致，`.sha256.txt` 与 ZIP 一致）。
+  注：当前工作树包含等待复审的未提交 F1.2 修改，故打包验证使用 `--allow-dirty`；复审并提交后须按正式流程在不使用 `--allow-dirty` 的干净工作树重新执行 `npm run package` 与 `npm run verify:package`。

@@ -82,7 +82,8 @@ const stages = [
   ['单元测试', 'run-unit.js', 'unit'],
   ['Python 独立运行', 'verify-python.js', 'python'],
   ['DSL 集成', 'dsl-integration.test.js', 'dsl'],
-  ['浏览器 E2E', 'e2e.test.js', 'e2e']
+  ['浏览器 E2E', 'e2e.test.js', 'e2e'],
+  ['函数面板 E2E', 'functions-e2e.js', 'functions']
 ];
 
 const results = {};
@@ -112,6 +113,7 @@ console.log(line('单元测试', 'unit'));
 console.log(line('Python 独立运行', 'python'));
 console.log(line('DSL 集成', 'dsl'));
 console.log(line('浏览器 E2E', 'e2e'));
+console.log(line('函数面板 E2E', 'functions'));
 
 const values = Object.values(results);
 const missingKeys = Object.keys(details);
